@@ -48,6 +48,9 @@ tests/integration.rs        End-to-end tests on small DBs. NOTE: end_to_end_samp
                             table-based sampled path itself, not lama_attack / lazy_lns.
 plotting/                   Python plots/tables for the paper (see "Plotting" below).
 run_me.sh                   Cluster driver (hopper): pull, build, submit missing configs, track resources.
+delete_results.sh           Permanently deletes LAMa sampled results (limits/ only, merged + every run dir +
+                            archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
+                            (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
 run_lama_one.slurm          One LAMa config; submitted by run_me.sh with all sizes on the command line.
 merge_runs.py               Merges the runs <grid>_run0..N of one config round-robin (dedup, cut at 1000)
                             into <grid>/<name>/limits/ (results JSON gets "merged_from"). Called by run_me.sh.
@@ -214,11 +217,13 @@ TIMEOUT -> 2x time; a run that hit its LNS deadline before 1000 outputs -> rerun
 (runs converge in < 1 h or stall; more time did not help). High-dim limits: nh 24 h, grid 2-3D 4 h, 4D 12 h,
 5D 24 h, 6D 48 h. The LNS gets
 85% of the limit minus 15 min, so jobs normally finish and write results. Re-run run_me.sh to resubmit
-whatever failed; it never deletes results. 2D configs: RUNS=3 one-shot runs each (only runs with no result
+whatever failed; it never deletes results. 2D configs (since 2026-11-22): DEFAULT RUNS=1 = one run straight into
+<grid>/<name>/limits/, finished by any consistent result there (single or an earlier merge). RUNS=3 (must be
+passed every time, also for status) = one-shot runs each in <grid>_run<k> (only runs with no result
 are resubmitted), merged when all are finished; a config whose 50x50 result already has 1000 consistent
 DBs gets no runs; merged < 100 consistent shows LOW in the status. RUNS=4 adds a run4; with ONLY_LOW=1 the
-extra run goes only to LOW configs (others keep merging over runs 1-3). RUNS defaults to the highest
-databases/<grid>_run<k> on disk (min 3), so a plain `bash run_me.sh status` still merges run4 in. Partitions: normal (7 days, 180 GB+ nodes), bigmem (1 TB).
+extra run goes only to LOW configs (others keep merging over runs 1-3). RUNS no longer auto-detects run dirs:
+pass RUNS=4 if run4 dirs exist. Partitions: normal (7 days, 180 GB+ nodes), bigmem (1 TB).
 
 Old (pre-2026-11-17) failure history, from sacct: job 3275393 (probs_2d array) and 3275408 (highdim).
 

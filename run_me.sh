@@ -1,7 +1,10 @@
 #!/bin/bash
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
-#   bash run_me.sh                    # 50x50 sampled sweep: 6 datasets x 3 dists x 1,2,5,10,20,30% queries
+#   bash run_me.sh                    # 50x50 sampled sweep: 6 datasets x 3 dists x 1,2,5,10,20,30% queries,
+#                                     # ONE run per config straight into databases/50x50/ (no merge)
+#   RUNS=3 bash run_me.sh             # 3 runs per config in databases/50x50_run1..3/, merged into 50x50/
+#   bash delete_results.sh -n busstop -d gaussian -p 20%   # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
@@ -37,11 +40,14 @@
 #      A run that hit its LNS deadline before OUTPUTS (1000) consistent databases is rerun with the SAME
 #      time limit (more time did not help: runs converge in < 2 h or stall). First attempts ask small
 #      (10 GB, 1-3 h by dataset size, see time_2d) so they start quickly.
-#   6. 2D configs run RUNS (3) independent times into databases/<grid>_run<k>/ (one shot each: a run with
+#   6. RUNS=1 (default): each 2D config is ONE run straight into databases/<grid>/<name>/limits/; any
+#      consistent result there (single run or an earlier merge) finishes it.
+#      RUNS>=2: 2D configs run RUNS independent times into databases/<grid>_run<k>/ (one shot each: a run with
 #      any pair-LNS result is finished; only failures without a result are resubmitted). When all runs of
 #      a config are finished, merge_runs.py combines them round-robin (deduplicated, cut at OUTPUTS) into
 #      databases/<grid>/<name>/limits/, the place the plots read. A config whose result there already has
-#      OUTPUTS consistent databases gets no runs. More runs later: RUNS=4 bash run_me.sh adds a run4.
+#      OUTPUTS consistent databases gets no runs. More runs later: RUNS=4 bash run_me.sh adds a run4
+#      (RUNS must be given every time: without it run_me.sh is in single-run mode and ignores run dirs).
 #      High-dim configs (HIGHDIM=1) stay single runs in their own dir (queue time).
 #   7. prints the status table
 # A result counts as done only if results_*.json was written by the pair-LNS code (it has an "lns" field);
@@ -75,10 +81,11 @@ read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-1}"   # 1: perfect (attacker know
 CPUS_2D="${CPUS_2D:-16}"
 MEM_2D_GB="${MEM_2D_GB:-10}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per run (--lns-outputs) and per merged config
-# independent runs per 2D config, merged by merge_runs.py. Default: 3, or the highest databases/<grid>_run<k>
-# that exists (so a plain run after RUNS=4 still merges run4 in)
-RUNS="${RUNS:-$(ls -d databases/"${GRID_2D:-50x50}"_run* 2>/dev/null | sed -E 's/.*_run([0-9]+)$/\1/' | sort -n | tail -1)}"
-(( ${RUNS:-0} < 3 )) && RUNS=3
+# independent runs per 2D config. Default 1: ONE run straight into databases/<grid>/ (no run dirs, no merge).
+# RUNS=3 (or more): runs into databases/<grid>_run<k>/, merged by merge_runs.py. Pass it every time you want
+# the multi-run behaviour (also for `status`), and RUNS=4 if you have run4 dirs.
+RUNS="${RUNS:-1}"
+(( RUNS < 1 )) && RUNS=1
 ONLY_LOW="${ONLY_LOW:-}"     # 1: runs beyond the 3rd are only submitted for configs flagged LOW (< MIN_OUTPUTS consistent)
 MIN_OUTPUTS=100              # a merged config with fewer consistent databases is flagged LOW in the status
 NORMAL_MAX_GB=170      # normal nodes have 180 GB; above this go to bigmem
@@ -135,6 +142,10 @@ configs() {
     for n in "${names[@]}"; do
         for d in "${DISTS_ARR[@]}"; do
             for p in "${PROBS_ARR[@]}"; do
+                if (( RUNS == 1 )); then  # single run straight into <grid>/
+                    echo "${n}_${d}_p${p}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                    continue
+                fi
                 for k in $(seq 1 "$RUNS"); do
                     echo "${n}_${d}_p${p}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
                 done
@@ -291,10 +302,15 @@ refresh_usage() {
 }
 
 # history of one job name from the tsv: attempts, last state, last req mem/time, max peak
+# Jobs submitted before a reset in logs/run_me/resets.tsv (written by delete_results.sh: "<job name>\t<time>",
+# also covering its _run<k> jobs) are ignored, so a deleted config starts with a clean history.
+RESETS="logs/run_me/resets.tsv"
 history_of() {
-    awk -F'\t' -v n="$1" 'NR > 1 && $1 == n {
+    [[ -f "$RESETS" ]] || : > "$RESETS"
+    awk -F'\t' -v n="$1" 'FILENAME == ARGV[1] { if (($1 == n || index(n, $1 "_run") == 1) && $2 > cut) cut = $2; next }
+        FNR > 1 && $1 == n && $9 >= cut {
             a++; st = $3; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if (st == "COMPLETED" && $6 + 0 > okpk) okpk = $6 + 0 }
-        END { printf "%d %s %s %s %s %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0 }' "$TSV"
+        END { printf "%d %s %s %s %s %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0 }' "$RESETS" "$TSV"
 }
 
 # ---------------------------------------------------------------- main
@@ -389,6 +405,14 @@ main() {
                 mkdir -p "$DB_ROOT/$dir/$name"
                 ln -s "../../$base/$name/$name.json" "$DB_ROOT/$dir/$name/$name.json"
             fi
+        elif [[ "$dir" == "$GRID_2D" && "$noise" == 0 ]]; then
+            # RUNS=1 single 2D run: one shot like a run dir, any CONSISTENT result (single or an earlier
+            # merge) finishes it; none / inconsistent is (re)submitted
+            if [[ "$rstate" != none && "$rstate" != inconsistent ]]; then
+                n_done=$((n_done + 1))
+                status_lines+=("DONE     $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob")$(merged_note "$res")")
+                continue
+            fi
         elif [[ "$rstate" == done || "$rstate" == exhausted ]]; then
             n_done=$((n_done + 1))
             status_lines+=("DONE     $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")")
@@ -473,7 +497,7 @@ main() {
             read -r bkey name base dim dist prob <<< "$m"
             # runs this config has: 1..3 always, plus any later run with a result or a queued job
             # (ONLY_LOW skips run4+ for configs that are not LOW, so those merge over 3 runs)
-            local nruns=3
+            local nruns=$(( RUNS < 3 ? RUNS : 3 ))
             for k in $(seq 4 "$RUNS"); do
                 if grep -qx "$(job_name "${bkey}_run$k")" <<< "$queued" || \
                    [[ -f "$(result_file "" "$name" "${base}_run$k" "$dim" "$dist" "$prob")" ]]; then nruns=$k; fi

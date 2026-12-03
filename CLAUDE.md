@@ -48,14 +48,10 @@ tests/integration.rs        End-to-end tests on small DBs. NOTE: end_to_end_samp
                             table-based sampled path itself, not lama_attack / lazy_lns.
 plotting/                   Python plots/tables for the paper (see "Plotting" below).
 run_me.sh                   Cluster driver (hopper): pull, build, submit missing configs, track resources.
-delete_results.sh           Permanently deletes LAMa sampled results (limits/ only, merged + every run dir +
+delete_results.sh           Permanently deletes LAMa sampled results (limits/ only, <grid>/ + any leftover <grid>_run* dir +
                             archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
                             (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
 run_lama_one.slurm          One LAMa config; submitted by run_me.sh with all sizes on the command line.
-promote_best_run.py         One-off (2026-12-03): replaces each MERGED result ("merged_from") by the one run
-                            with the lowest oriented mean MSE to the TRUTH (user's choice; consistent runs first),
-                            deletes the other run copies; promoted results get "promoted_from". Dry run unless
-                            --apply. (merge_runs.py, the old round-robin merge of <grid>_run*, was removed.)
 build_bin.slurm             Builds in the singularity container; snapshots to bin/lama_<ts>_<hash>, bin/lama symlink.
 run_LAMA_*.slurm            Older array scripts (perfect, probs_2d, probs_highdim, noise, noise_sweep).
 local_run.sh, local_run_noise_sweep.sh   Local equivalents of the slurm scripts.
@@ -78,8 +74,8 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
    Who knows the noise (since 2026-11-20): perfect (p = 1) eps = max_dist_err (attacker knows the bound);
    SAMPLED (p < 1) queries are drawn from the noisy p' but eps = VC bound ONLY (attacker unaware, the
    "realistic" case). results get `dist_noise`, `max_dist_err`, `noise_known` (true = perfect). run_me.sh:
-   `NOISE=only NOISE_PROBS=0.3` = sampled noise sweep, one pair-LNS run per config straight into <grid>/
-   (no run1..3 merge). 15x15 spitz gaussian 30% TV 0.02: max_dist_err 0.0016 vs eps 0.042.
+   `NOISE=only NOISE_PROBS=0.3` = sampled noise sweep, one pair-LNS run per config straight into <grid>/.
+   15x15 spitz gaussian 30% TV 0.02: max_dist_err 0.0016 vs eps 0.042.
    Expected probability of a tuple = sum of P(query) over queries enclosing the tuple's MBQ
    (prefix-sum precompute in `precompute_cumulative_results`).
 2. **Sampling** (`selector.rs::sample_percent_responses`): ceil(M * p) queries i.i.d. (thread_rng, NOT
@@ -174,11 +170,12 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
   - sampled: `<name>_<dist>_p<q>_reconstruction.json` and `results_<name>_<dist>_p<q>.json`, q in Rust f64
     Display (0.01, 0.1, 0.3; 1.0 -> "1").
   - noisy distribution: `..._p1_noise<tv>...` (15x15 TV sweep).
-  - 2D sampled (since 2026-11-18): 3 independent runs in `databases/50x50_run{1,2,3}/<name>/limits/`
-    (input json symlinked from 50x50), `50x50_run0` = best earlier single run; the MERGE is what sits in
-    `50x50/<name>/limits/` (`merged_from` = DBs used per run). Runs draw their own query samples, so a
-    merged DB is consistent with its own run's sample. High-dim stays single runs.
-  - `archive_other_runs/<ts>/`: displaced results (keep-better; merges OVERWRITE since 2026-11-20, no copy);
+  - 2D sampled: ONE run per config in `50x50/<name>/limits/`. Nov 18 - Dec 2 there were 3 runs per config
+    in `50x50_run{1,2,3}` merged round-robin; on 2026-12-03 every merged result (55) was replaced by the ONE
+    run with the lowest oriented mean MSE to the TRUTH (user's choice; consistent runs first) and the other
+    copies deleted (one-off script promote_best_run.py, since removed). Those results carry
+    `promoted_from` (pick rule, MSE per run); the picks are in hopper logs/promote_best_run.tsv.
+  - `archive_other_runs/<ts>/`: displaced results (keep-better);
   - `archive_pre_lns/`: results from the old sampled code, copied by run_me.sh before rerunning;
     `archive_short_runs/<ts>/`: pair-LNS runs that hit their deadline before 1000 outputs.
 - Reconstruction JSON: list of databases; each a list of {"true": [...], "reconstructed": [...],

@@ -52,8 +52,10 @@ delete_results.sh           Permanently deletes LAMa sampled results (limits/ on
                             archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
                             (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
 run_lama_one.slurm          One LAMa config; submitted by run_me.sh with all sizes on the command line.
-merge_runs.py               Merges the runs <grid>_run0..N of one config round-robin (dedup, cut at 1000)
-                            into <grid>/<name>/limits/ (results JSON gets "merged_from"). Called by run_me.sh.
+promote_best_run.py         One-off (2026-12-03): replaces each MERGED result ("merged_from") by the one run
+                            with the lowest oriented mean MSE to the TRUTH (user's choice; consistent runs first),
+                            deletes the other run copies; promoted results get "promoted_from". Dry run unless
+                            --apply. (merge_runs.py, the old round-robin merge of <grid>_run*, was removed.)
 build_bin.slurm             Builds in the singularity container; snapshots to bin/lama_<ts>_<hash>, bin/lama symlink.
 run_LAMA_*.slurm            Older array scripts (perfect, probs_2d, probs_highdim, noise, noise_sweep).
 local_run.sh, local_run_noise_sweep.sh   Local equivalents of the slurm scripts.
@@ -213,17 +215,14 @@ log) -> submits each config without a finished pair-LNS result and not queued, j
 10 GB / 16 CPUs / 1 h (spitz), 2 h (drink), 3 h (others), no longer x2 at <=2% (since 2026-11-20:
 every consistent Nov-20 run finished within 1.91 h, stalled ones fail and resubmit sooner; results now record
 `lns.first_consistent_secs`, and the log a 'Restart N reached consistency' line); OOM -> 2x memory (bigmem > 170 GB);
-TIMEOUT -> 2x time; a run that hit its LNS deadline before 1000 outputs -> rerun with the SAME time
-(runs converge in < 1 h or stall; more time did not help). High-dim limits: nh 24 h, grid 2-3D 4 h, 4D 12 h,
+TIMEOUT -> 2x time (a run that hit its LNS deadline before 1000 outputs is NOT rerun if consistent)
+(runs converge in < 1 h or stall). High-dim limits: nh 24 h, grid 2-3D 4 h, 4D 12 h,
 5D 24 h, 6D 48 h. The LNS gets
 85% of the limit minus 15 min, so jobs normally finish and write results. Re-run run_me.sh to resubmit
-whatever failed; it never deletes results. 2D configs (since 2026-11-22): DEFAULT RUNS=1 = one run straight into
-<grid>/<name>/limits/, finished by any consistent result there (single or an earlier merge). RUNS=3 (must be
-passed every time, also for status) = one-shot runs each in <grid>_run<k> (only runs with no result
-are resubmitted), merged when all are finished; a config whose 50x50 result already has 1000 consistent
-DBs gets no runs; merged < 100 consistent shows LOW in the status. RUNS=4 adds a run4; with ONLY_LOW=1 the
-extra run goes only to LOW configs (others keep merging over runs 1-3). RUNS no longer auto-detects run dirs:
-pass RUNS=4 if run4 dirs exist. Partitions: normal (7 days, 180 GB+ nodes), bigmem (1 TB).
+whatever failed; it never deletes results. Since 2026-12-03 every config is ONE run (no run dirs, no merging,
+RUNS/ONLY_LOW removed) aiming at 1000 outputs: a consistent pair-LNS result is DONE whatever its count;
+no result / inconsistent is resubmitted, at most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per config
+(counted from logs/run_me/since; delete_results.sh resets the count). Partitions: normal (7 days, 180 GB+ nodes), bigmem (1 TB).
 
 Old (pre-2026-11-17) failure history, from sacct: job 3275393 (probs_2d array) and 3275408 (highdim).
 

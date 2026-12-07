@@ -52,6 +52,9 @@ delete_results.sh           Permanently deletes LAMa sampled results (limits/ on
                             archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
                             (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
 run_lama_one.slurm          One LAMa config; submitted by run_me.sh with all sizes on the command line.
+run_lama_bigmem.slurm       Same run on bigmem with up to 3 TB (run_me.sh caps at 1000 GB; Slurm does not).
+special_highdim.sh          One-off 5D/6D runs (Dec 2026): 6D 30%/1%/0.1%, 5D 0.5%, long t = 1 start
+                            (48 h x 2 for 6D, 6 h x 6 for 5D), 500-1900 GB. Header says why.
 build_bin.slurm             Builds in the singularity container; snapshots to bin/lama_<ts>_<hash>, bin/lama symlink.
 run_LAMA_*.slurm            Older array scripts (perfect, probs_2d, probs_highdim, noise, noise_sweep).
 local_run.sh, local_run_noise_sweep.sh   Local equivalents of the slurm scripts.
@@ -219,7 +222,11 @@ TIMEOUT -> 2x time (a run that hit its LNS deadline before 1000 outputs is NOT r
 whatever failed; it never deletes results. Since 2026-12-03 every config is ONE run (no run dirs, no merging,
 RUNS/ONLY_LOW removed) aiming at 1000 outputs: a consistent pair-LNS result is DONE whatever its count;
 no result / inconsistent is resubmitted, at most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per config
-(counted from logs/run_me/since; delete_results.sh resets the count). Partitions: normal (7 days, 180 GB+ nodes), bigmem (1 TB).
+(counted from logs/run_me/since; delete_results.sh resets the count). Partitions: normal (7 days, 180 GB+ nodes),
+bigmem (12 x 1 TB, 8 x 2 TB, 2 x 4 TB; MaxMemPerNode unlimited, no QOS memory cap; <= 1900G fits any >= 2 TB node).
+5D/6D status (2026-12-07): 6D never wrote a result (30%: t = 1 start failed 8 x 3.2 h at 250 GB; 1%: start failed
+twice, OOM at 400 GB; 0.1%: OOM at 400 GB before the start); 5D 1%/2% inconsistent after ~58 h LNS, outputs at
+chance (oriented MSE ~28 vs 29.1 random placement); 5D 0.5% start failed 10 x 30 min. -> special_highdim.sh.
 
 Old (pre-2026-11-17) failure history, from sacct: job 3275393 (probs_2d array) and 3275408 (highdim).
 

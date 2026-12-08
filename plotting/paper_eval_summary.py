@@ -1,6 +1,6 @@
 """
 Text summary of the realistic-case (sampled queries) results for writing Section 6.2 of the paper.
-Run from the plotting folder:  python paper_eval_summary.py [--grid 50x50] [--qs 1,2,3,5,10,20,30] [-j 8] > summary.md
+Run from the plotting folder:  python paper_eval_summary.py [--grid 50x50] [--qs 1,2,5] [-j 8] > summary.md
 Configs are scored in parallel (-j worker processes, default 8: a 1000-DB highway run needs ~1.1 GB per worker);
 progress goes to stderr.
 
@@ -9,8 +9,9 @@ Every number is computed the same way as the figure / table it feeds:
   * Box plots (fig:big_combined_figure): data_loader.build_box_data -> MSE (calculate_mse, not /dims) of every
     database in each method's reconstruction space (LAMa: its output DBs; Even Less / Remin: 1000 draws).
   * Output quality (fig:worst_case): data_loader.compute_dataset_metrics -> hull centroid / diameter MSE (/dims).
-  * tab:output_quality: max over records of the Euclidean distance between the record's centroid (diameter
-    midpoint) placement and its true value, i.e. the worst-case distance of a single reconstructed point.
+  * tab:output_quality: per dataset, the LAMa config (dist, query %) with the lowest ball MSE; for every method
+    there: centroid / diameter / ball MSE (/dims, as the figure), mean MSE over all its databases (calculate_mse,
+    not /dims, the expected error of picking one at random), and the worst-case per-record distance.
   * Higher dimensions: hull centroid MSE of the gaussian 30% runs (grid 2D..6D, New Hampshire).
 LAMa's databases are scored as saved (no orientation from the truth; data_loader ORIENTATION note).
 """
@@ -24,7 +25,7 @@ import numpy as np
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
 
-from data_loader import baseline_space, compute_dataset_metrics, lama_space
+from data_loader import baseline_space, compute_dataset_metrics, lama_space, min_enclosing_ball
 from globals_vars import format_db_name
 
 BASE_DIR = "../databases"
@@ -69,9 +70,9 @@ def space(grid, db, dist, method, q):
 
 def hull_stats(A, true):
     """One convex hull per record over all databases (A: (#DBs, #records, dims)). Returns
-    (centroid MSE, diameter MSE) exactly as data_loader.compute_dataset_metrics, plus the max over records of
-    the Euclidean distance of the hull centroid / diameter midpoint to the truth (tab:output_quality)."""
-    cents, mids = np.empty_like(true), np.empty_like(true)
+    (centroid MSE, diameter MSE, ball MSE) exactly as data_loader.compute_dataset_metrics(ball=True), plus the
+    max over records of the Euclidean distance of each placement to the truth (tab:output_quality)."""
+    cents, mids, balls = np.empty_like(true), np.empty_like(true), np.empty_like(true)
     for i in range(true.shape[0]):
         v = np.unique(A[:, i], axis=0)
         if len(v) > 2:
@@ -86,10 +87,14 @@ def hull_stats(A, true):
             mids[i] = (v[a] + v[b]) / 2
         else:
             mids[i] = v[0]
-    dc, dd = cents - true, mids - true
+        balls[i] = min_enclosing_ball(v)[0] if true.shape[1] == 2 else np.nan
     dims = true.shape[1]
-    return (float(np.mean(np.sum(dc ** 2, 1) / dims)), float(np.mean(np.sum(dd ** 2, 1) / dims)),
-            float(np.linalg.norm(dc, axis=1).max()), float(np.linalg.norm(dd, axis=1).max()))
+    out = {}
+    for key, pts in (("cent", cents), ("diam", mids), ("ball", balls)):
+        d = pts - true
+        out[key] = float(np.mean(np.sum(d ** 2, 1) / dims))
+        out["eps_" + key] = float(np.linalg.norm(d, axis=1).max())
+    return out
 
 
 def config_stats(grid, db, dist, q, method):
@@ -100,10 +105,8 @@ def config_stats(grid, db, dist, q, method):
     A = np.stack(sp).astype(float)
     del sp
     mses = np.mean(np.sum((A - true) ** 2, axis=2), axis=1)  # calculate_mse per database
-    cent, diam, eps_cent, eps_diam = hull_stats(A, true)
-    return {"k": len(A), "median": float(np.median(mses)), "q1": float(np.percentile(mses, 25)),
-            "q3": float(np.percentile(mses, 75)), "cent": cent, "diam": diam,
-            "eps_cent": eps_cent, "eps_diam": eps_diam}
+    return {"k": len(A), "median": float(np.median(mses)), "mean": float(np.mean(mses)),
+            "q1": float(np.percentile(mses, 25)), "q3": float(np.percentile(mses, 75)), **hull_stats(A, true)}
 
 
 def _job(args):
@@ -153,7 +156,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-dir", default="../databases")
     ap.add_argument("--grid", default="50x50")
-    ap.add_argument("--qs", default="1,2,3,5,10,20,30", help="query percents (missing ones are reported)")
+    ap.add_argument("--qs", default="1,2,5", help="query percents (missing ones are reported)")
     ap.add_argument("--datasets", default=",".join(DATASETS))
     ap.add_argument("--dists", default=",".join(DISTS))
     ap.add_argument("--no-highdim", action="store_true")
@@ -232,7 +235,7 @@ def main():
           ", ".join(f"{LABEL[m]} {f(float(np.median(v)))}" for m, v in iqr.items() if v) + "\n")
 
     # ---- 2. Output quality
-    print("## 2. Output quality (fig:worst_case): hull centroid / diameter MSE per query %\n")
+    print("## 2. Output quality (fig:worst_case): hull centroid / diameter / ball MSE per query %\n")
     rows, below, tot2 = [], 0, 0
     tc = {m: {} for m in METHODS}
     for db in dbs:
@@ -240,44 +243,52 @@ def main():
             for m in METHODS:
                 cs = [g(db, dist, q, m, "cent") for q in qs]
                 ds = [g(db, dist, q, m, "diam") for q in qs]
-                tc[m][(db, dist)] = (trend(cs), trend(ds))
+                bs_ = [g(db, dist, q, m, "ball") for q in qs]
+                tc[m][(db, dist)] = (trend(cs), trend(ds), trend(bs_))
                 rows.append([format_db_name(db), dist, LABEL[m]] +
-                            [f"{f(c)} / {f(d)}" if c is not None else M for c, d in zip(cs, ds)] +
-                            [f"{tc[m][(db, dist)][0]} / {tc[m][(db, dist)][1]}"])
+                            [f"{f(c)} / {f(d)} / {f(b)}" if c is not None else M for c, d, b in zip(cs, ds, bs_)] +
+                            [" / ".join(tc[m][(db, dist)])])
             for q in qs:
-                for key in ("cent", "diam"):
+                for key in ("cent", "diam", "ball"):
                     lv = g(db, dist, q, "limits", key)
                     bs = [g(db, dist, q, m, key) for m in METHODS[1:]]
                     if lv is None or None in bs:
                         continue
                     tot2 += 1
                     below += lv < min(bs)
-    table(["Dataset", "Dist", "Method"] + [f"{q:g}%" for q in qs] + ["trend cent / diam"], rows)
+    table(["Dataset", "Dist", "Method"] + [f"{q:g}%" for q in qs] + ["trend cent / diam / ball"], rows)
     print(f"LAMa below both SOTAs in {below}/{tot2} (config, strategy) pairs.\n")
     for m in METHODS:
         c = {}
         for pair in tc[m].values():
             for t in pair:
                 c[t] = c.get(t, 0) + 1
-        print(f"- {LABEL[m]} trend (cent + diam): " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())))
+        print(f"- {LABEL[m]} trend (cent + diam + ball): " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())))
     print()
 
     # ---- 3. tab:output_quality
-    q_tab = 30.0 if 30.0 in qs else qs[-1]
-    print(f"## 3. tab:output_quality at {q_tab:g}%: worst-case distance (cent / diam), max over the dists "
-          f"(and per dist below)\n")
-    for dsel in [dists] + [[d] for d in dists]:
-        rows = []
+    keys = ("cent", "diam", "ball", "mean")
+    print("## 3. tab:output_quality: per dataset, the LAMa config with the lowest ball MSE\n")
+    print("cent / diam / ball = hull MSE (/dims, as fig:worst_case); mean = mean MSE over all databases (not /dims); "
+          "eps = worst-case per-record distance of the ball centre.\n")
+    rows, tex = [], []
+    for db in dbs:
+        cands = [(g(db, d, q, "limits", "ball"), d, q) for d in dists for q in qs
+                 if g(db, d, q, "limits", "ball") is not None]
+        if not cands:
+            rows.append([format_db_name(db)] + [M] * (2 + 5 * len(METHODS)))
+            continue
+        _, d, q = min(cands)
+        row, trow = [format_db_name(db), d, f"{q:g}%"], [format_db_name(db), d.capitalize(), f"{q:g}\\%"]
         for m in METHODS:
-            row = [LABEL[m]]
-            for db in dbs:
-                for key in ("eps_cent", "eps_diam"):
-                    v = [g(db, d, q_tab, m, key) for d in dsel]
-                    v = [x for x in v if x is not None]
-                    row.append(max(v) if v else None)
-            rows.append(row)
-        print(f"Dists: {', '.join(dsel)}\n")
-        table(["Method"] + [f"{format_db_name(db)} {k}" for db in dbs for k in ("cent", "diam")], rows)
+            vals = [g(db, d, q, m, k) for k in keys]
+            row += vals + [g(db, d, q, m, "eps_ball")]
+            trow += [M if v is None else f"{v:.2f}" if v < 100 else f"{v:.0f}" for v in vals]
+        rows.append(row)
+        tex.append(" & ".join(trow) + " \\\\")
+    table(["Dataset", "Dist", "Query %"] + [f"{LABEL[m]} {k}" for m in METHODS for k in keys + ("eps",)], rows)
+    print("LaTeX rows (Dataset & Dist & Query & LAMa cent & diam & ball & mean & Even Less ... & Remin ...):\n")
+    print("```\n" + "\n".join(tex) + "\n```\n")
 
     # ---- 4. Higher dimensions
     if not a.no_highdim:

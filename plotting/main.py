@@ -1,6 +1,8 @@
 import os
 import json
 import matplotlib.pyplot as plt
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from tqdm import tqdm
 
 import plot_grid_mse
 from data_loader import build_box_data, load_grid_mse_data, load_convex_mse_data, load_running_time_data, load_running_time_lines_data, \
@@ -64,6 +66,15 @@ LABELS = {
 }
 
 METHOD_ORDER = ['limits', 'even_less', 'remin', 'reminp']
+
+
+def _write_box_json(base_dir, db, distributions, methods, query_percents):
+    """Worker for the box-plot loop: build one dataset's box data and write it; returns the JSON path."""
+    path = f"../figures/box/{db}_50x50_mse_distribution_boxplot.json"
+    data = build_box_data(base_dir, db, distributions, methods, query_percents)
+    with open(path, "w") as f:
+        json.dump(data, f)
+    return path
 
 
 def setup_sleek_style():
@@ -134,19 +145,27 @@ if __name__ == "__main__":
     #                     grid_tag="_50x50", xticks=query_percents_50, ylim=None, yticks=None, xscale="category")
 
     # BOX PLOTS (50x50): MSE of every database in each method's reconstruction space.
-    # Every method told its orientation (data_loader ORIENTATION ORACLE): LAMa = its output DBs, each in its
-    # best grid symmetry; Even Less / Remin = oriented_box_space (Procrustes rotation, then 1000 draws over
-    # every box size / shift). build_box_data(..., oriented=False) = raw appendix version. JSON rebuilt each run.
+    # LAMa = its output DBs as saved (orientation picked by Rust from leakage; data_loader ORIENTATION note);
+    # Even Less / Remin = grid_placement_space (1000 placements, no truth). JSON rebuilt each run.
     print("Generating Box Plots...")
     os.makedirs("../figures/box", exist_ok=True)
+    # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,
+    # because of the GIL). Plotting stays in this process (matplotlib is not safe to share).
+    with ProcessPoolExecutor(max_workers=len(datasets)) as pool:
+        futures = {pool.submit(_write_box_json, BASE_DIR, db, distributions, methods, query_percents_50): db
+                   for db in datasets}
+        box_paths = {}
+        for fut in tqdm(as_completed(futures), total=len(futures)):
+            box_paths[futures[fut]] = fut.result()
     for db in datasets:
-        box_json_path = f"../figures/box/{db}_50x50_mse_distribution_boxplot.json"
-        with open(box_json_path, "w") as f:
-            json.dump(build_box_data(BASE_DIR, db, distributions, methods, query_percents_50), f)
+        box_json_path = box_paths[db]
         # Two figures per database: low (1/2/5%) and high (10/20/30%) query percents
-        for part, queries in (("low", (1.0, 2.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
-            plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
-                              queries=queries, tag=f"_50x50_{part}")
+        # for part, queries in (("low", (1.0, 2.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
+        #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
+        #                       queries=queries, tag=f"_50x50_{part}")
+
+        plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
+                          queries=(1.0, 3.0, 5.0), tag=f"_50x50_low")
 
     # # HISTOGRAMS
     # print("Generating Histogram Plots...")

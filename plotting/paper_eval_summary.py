@@ -10,7 +10,7 @@ Every number is computed the same way as the figure / table it feeds:
   * tab:output_quality: max over records of the Euclidean distance between the record's centroid (diameter
     midpoint) placement and its true value, i.e. the worst-case distance of a single reconstructed point.
   * Higher dimensions: hull centroid MSE of the gaussian 30% runs (grid 2D..6D, New Hampshire).
---raw: score every method without the orientation oracle (data_loader ORIENTATION ORACLE note; default oriented).
+LAMa's databases are scored as saved (no orientation from the truth; data_loader ORIENTATION note).
 """
 import argparse
 import json
@@ -57,10 +57,10 @@ def load_results(grid, db, dist, q):
         return None
 
 
-def space(grid, db, dist, method, q, oriented):
+def space(grid, db, dist, method, q):
     if method == "limits":
-        return lama_space(BASE_DIR, grid, db, dist, q, oriented=oriented)
-    return baseline_space(BASE_DIR, grid, db, dist, method, q, oriented=oriented)
+        return lama_space(BASE_DIR, grid, db, dist, q)
+    return baseline_space(BASE_DIR, grid, db, dist, method, q)
 
 
 def placements(clouds, true):
@@ -84,8 +84,8 @@ def placements(clouds, true):
     return np.array(cents), np.array(mids)
 
 
-def config_stats(grid, db, dist, q, method, oriented):
-    true, sp = space(grid, db, dist, method, q, oriented)
+def config_stats(grid, db, dist, q, method):
+    true, sp = space(grid, db, dist, method, q)
     if sp is None:
         return None
     true = np.asarray(true, dtype=float)
@@ -118,19 +118,18 @@ def main():
     ap.add_argument("--qs", default="1,2,3,5,10,20,30", help="query percents (missing ones are reported)")
     ap.add_argument("--datasets", default=",".join(DATASETS))
     ap.add_argument("--dists", default=",".join(DISTS))
-    ap.add_argument("--raw", action="store_true", help="no orientation oracle")
     ap.add_argument("--no-highdim", action="store_true")
     a = ap.parse_args()
     BASE_DIR = a.base_dir
-    grid, qs, oriented = a.grid, [float(x) for x in a.qs.split(",")], not a.raw
+    grid, qs = a.grid, [float(x) for x in a.qs.split(",")]
     dbs, dists = a.datasets.split(","), a.dists.split(",")
 
-    S = {(db, dist, q, m): config_stats(grid, db, dist, q, m, oriented)
+    S = {(db, dist, q, m): config_stats(grid, db, dist, q, m)
          for db in dbs for dist in dists for q in qs for m in METHODS}
     g = lambda db, dist, q, m, key: (S[(db, dist, q, m)] or {}).get(key)
     present = [q for q in qs if any(S[(db, dist, q, "limits")] for db in dbs for dist in dists)]
 
-    print(f"# Realistic-case summary, {grid}, {'oriented (orientation oracle)' if oriented else 'raw'}\n")
+    print(f"# Realistic-case summary, {grid}\n")
     print(f"Query %s with LAMa results: {', '.join(f'{q:g}%' for q in present) or 'none'}. "
           f"Requested but absent: {', '.join(f'{q:g}%' for q in qs if q not in present) or 'none'}.\n")
 
@@ -246,7 +245,7 @@ def main():
         print("## 4. Higher dimensions: gaussian 30%, hull centroid MSE (/dims), #DBs\n")
         rows = []
         for name, hgrid, db in HIGHDIM:
-            true, sp = lama_space(BASE_DIR, hgrid, db, "gaussian", 30.0, oriented=False)
+            true, sp = lama_space(BASE_DIR, hgrid, db, "gaussian", 30.0)
             if sp is None:
                 rows.append([name, M, M, M])
                 continue

@@ -21,12 +21,8 @@ MSE conventions (same as the rest of plotting/):
 
 Reconstruction space in the probabilistic (sampled-query) tables, items 2b and 4:
   * LAMa: every database it output (up to 1000; fewer if that is all the run produced).
-  * DEFAULT (--baseline-space oriented): every method is told its orientation (data_loader's ORIENTATION
-    ORACLE note): each LAMa database in its best of the 8 grid symmetries; Even Less / Remin rotated/reflected
-    by Procrustes (exact angle, more than LAMa gets), then SWEEP_SAMPLES (1000) databases drawn uniformly
-    over every w x h box (w, h = 1..N) and whole-cell position (data_loader.oriented_box_space). Scale and
-    shift never come from the truth. Without it (the other options) LAMa's databases are scored raw.
-  * --baseline-space grid: Even Less / Remin: SWEEP_SAMPLES (1000) databases drawn uniformly from every placement of the
+  * LAMa's databases are scored as saved (no orientation from the truth; data_loader ORIENTATION note).
+  * DEFAULT (--baseline-space grid): Even Less / Remin: SWEEP_SAMPLES (1000) databases drawn uniformly from every placement of the
     embedding on the N x N grid (data_loader.grid_placement_space):
     bounding box scaled to any w x h cells (w, h = 1..N), optionally reflected, rotated by any whole degree
     0..359 (reflection + rotation covers the horizontal / vertical / diagonal flips), shifted by whole cells,
@@ -53,8 +49,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 from data_loader import (calculate_mse, compute_dataset_metrics, generate_sampled_reconstructions,
-                         grid_placement_space, mass_centroid_mse, oriented_box_space, orient_to_truth,
-                         procrustes_align)
+                         grid_placement_space, mass_centroid_mse, procrustes_align)
 from falzon import falzon_mse_distribution
 from globals_vars import format_db_name
 
@@ -231,7 +226,7 @@ def box_reconstruction_space(embedding, n, seed, num_samples=SWEEP_SAMPLES):
     return clouds
 
 
-BASELINE_SPACE = os.environ.get("REBUTTAL_BASELINE_SPACE", "oriented")  # set from --baseline-space
+BASELINE_SPACE = os.environ.get("REBUTTAL_BASELINE_SPACE", "grid")  # set from --baseline-space
 
 
 def config_seed(*parts):
@@ -246,17 +241,9 @@ def load_baseline_space(grid, db, dist, method, query_pct, n):
         return None, None
     true = np.array([p["true"] for p in data], dtype=float)
     emb, seed = [p["reconstructed"] for p in data], config_seed(grid, db, dist, method, query_pct)
-    if BASELINE_SPACE == "oriented":
-        return true, oriented_box_space(true, emb, n, seed=seed)
     make = {"grid": grid_placement_space, "boxes": box_reconstruction_space,
             "sweep": sweep_reconstruction_space}[BASELINE_SPACE]
     return true, make(emb, n, seed=seed)
-
-
-def lama_scored(true, recons, n):
-    """LAMa's databases as scored in items 2b/4: with --baseline-space oriented (default) every method is told
-    its orientation, so each LAMa database is put in its best of the 8 grid symmetries; else raw."""
-    return orient_to_truth(true, recons, n) if BASELINE_SPACE == "oriented" else recons
 
 
 def space_metrics(true, space):
@@ -383,7 +370,7 @@ def table2_row(grid, n, q, db, dist, original_sweep):
     runs = load_json(lama_paths(grid, db, dist, q / 100)[0])
     if runs:
         true, recons = runs_to_arrays(runs)
-        row += [len(recons)] + space_metrics(true, lama_scored(true, recons, n))
+        row += [len(recons)] + space_metrics(true, recons)
     else:
         row += [None] * 5
     for m in BASELINES:
@@ -477,7 +464,7 @@ def realistic_row(grid, n, db, dist, q_pct):
     if runs:
         true, recons = runs_to_arrays(runs)
         lns = (res or {}).get("lns")  # only in results from the pair-LNS code
-        row += [len(recons), "yes" if lama_true_in_output(true, recons) else "NO"] + space_metrics(true, lama_scored(true, recons, n)) + [
+        row += [len(recons), "yes" if lama_true_in_output(true, recons) else "NO"] + space_metrics(true, recons) + [
                 f"{res['eps']:.4f}" if res else None, res["time_taken"] if res else None,
                 ("yes" if lns["output_is_consistent"] else "NO (best found)") if lns else "n/a (old code)",
                 lns["true_db_pairs_outside"] if lns else "n/a"]
@@ -954,7 +941,7 @@ if __name__ == "__main__":
                     help="also recompute the paper's random-sweep Table II eps for the baselines (slow)")
     ap.add_argument("--datasets", default=",".join(DATASETS), help="comma list (items 1b, 2, 4)")
     ap.add_argument("--dists", default=",".join(DISTS), help="comma list (items 1b, 2, 4)")
-    ap.add_argument("--baseline-space", choices=["oriented", "grid", "boxes", "sweep"], default="oriented",
+    ap.add_argument("--baseline-space", choices=["grid", "boxes", "sweep"], default="grid",
                     help="Even Less / Remin reconstruction space in items 2b and 4 (see the module docstring)")
     args = ap.parse_args()
     BASELINE_SPACE = args.baseline_space

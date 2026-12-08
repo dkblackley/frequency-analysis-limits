@@ -24,6 +24,7 @@ from print_noise_table import load_noise_data, print_noise_latex, save_noise_csv
     load_noise_sweep_data, print_noise_sweep_latex, save_noise_sweep_csv
 from plot_limits_time_per_recon import plot_limits_time_per_recon
 from spatial_reconstructions import plot_3d_reconstruction, plot_spatial_reconstruction
+from dump_3d_points import dump_3d_points
 
 # ==========================================
 # GLOBAL CONSTANTS & AESTHETICS
@@ -117,7 +118,8 @@ if __name__ == "__main__":
     grid_meth = methods + ["reminp"]
     distributions = ["uniform", "gaussian", "beta"]
     grid_sizes = [(n, f"{n}x{n}") for n in range(20, 51, 10)]
-    query_percents_50 = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
+    # query_percents_50 = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
+    query_percents_50 = (1.0, 2.0, 5.0)
 
     # # ---------------------------------------------------------
     # # 1. Grid Size vs MSE Plots
@@ -134,7 +136,9 @@ if __name__ == "__main__":
     # 2. Query Percent vs MSE (Convex Hulls), 50x50 grid
     # LAMa: databases/50x50/<db>/limits (merged runs); Even Less / Remin: databases/50x50/<db>/{even_less,remin}.
     # (The paper's original figure used 15x15: grid="15x15", limits_grid="15x15_average",
-    #  query_percents=(10.0, 20.0, 30.0) and plot_convex_mse's default axes.)
+    #  query_percents=(10.0, 20.0, 30.0), ylim=(-2, 85), yticks=(0, 40, 80), metrics=("centroid", "diameter").)
+    # y-axis keys: N_YTICKS / Y_TICKS / Y_TICKS_BY_DATASET at the top of plot_convex_mse.py.
+    # Lines: centroid (solid), diameter midpoint (dashed), smallest-enclosing-ball centre (dotted).
     # ---------------------------------------------------------
     # print("Loading nested data for Convex Hull metrics (50x50)...")
     # convex_50 = load_convex_mse_data(BASE_DIR, datasets, methods, distributions,
@@ -142,30 +146,30 @@ if __name__ == "__main__":
     # print("Generating Convex Hull Query % vs MSE plots (50x50)...")
     # for db in datasets:
     #     plot_convex_mse(convex_50, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS,
-    #                     grid_tag="_50x50", xticks=query_percents_50, ylim=None, yticks=None, xscale="category")
+    #                     grid_tag="_50x50", xticks=query_percents_50, xscale="category")
 
     # BOX PLOTS (50x50): MSE of every database in each method's reconstruction space.
     # LAMa = its output DBs as saved (orientation picked by Rust from leakage; data_loader ORIENTATION note);
     # Even Less / Remin = grid_placement_space (1000 placements, no truth). JSON rebuilt each run.
-    print("Generating Box Plots...")
-    os.makedirs("../figures/box", exist_ok=True)
-    # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,
-    # because of the GIL). Plotting stays in this process (matplotlib is not safe to share).
-    with ProcessPoolExecutor(max_workers=len(datasets)) as pool:
-        futures = {pool.submit(_write_box_json, BASE_DIR, db, distributions, methods, query_percents_50): db
-                   for db in datasets}
-        box_paths = {}
-        for fut in tqdm(as_completed(futures), total=len(futures)):
-            box_paths[futures[fut]] = fut.result()
-    for db in datasets:
-        box_json_path = box_paths[db]
-        # Two figures per database: low (1/2/5%) and high (10/20/30%) query percents
-        # for part, queries in (("low", (1.0, 2.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
-        #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
-        #                       queries=queries, tag=f"_50x50_{part}")
-
-        plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
-                          queries=(1.0, 3.0, 5.0), tag=f"_50x50_low")
+    # print("Generating Box Plots...")
+    # os.makedirs("../figures/box", exist_ok=True)
+    # # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,
+    # # because of the GIL). Plotting stays in this process (matplotlib is not safe to share).
+    # with ProcessPoolExecutor(max_workers=len(datasets)) as pool:
+    #     futures = {pool.submit(_write_box_json, BASE_DIR, db, distributions, methods, query_percents_50): db
+    #                for db in datasets}
+    #     box_paths = {}
+    #     for fut in tqdm(as_completed(futures), total=len(futures)):
+    #         box_paths[futures[fut]] = fut.result()
+    # for db in datasets:
+    #     box_json_path = box_paths[db]
+    #     # Two figures per database: low (1/2/5%) and high (10/20/30%) query percents
+    #     # for part, queries in (("low", (1.0, 2.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
+    #     #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
+    #     #                       queries=queries, tag=f"_50x50_{part}")
+    #
+    #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
+    #                       queries=(1.0, 2.0, 5.0), tag=f"_50x50_low")
 
     # # HISTOGRAMS
     # print("Generating Histogram Plots...")
@@ -252,5 +256,10 @@ if __name__ == "__main__":
     # ---------------------------------------------------------
     # 3D Spatial Reconstruction Plots
     # ---------------------------------------------------------
-    # print("Generating 3D Spatial Reconstruction Plots...")
-    # plot_3d_reconstruction("../figures/3d_recon/points_dump.json", OUTPUT_DIR)
+    print("Generating 3D Spatial Reconstruction Plots...")
+    points_json = dump_3d_points(
+        recon="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json",
+        out="../figures/3d_recon/points_dump.json",
+        points="centroid",  # best | centroid | diameter | lowest-cost
+    )
+    plot_3d_reconstruction(points_json, OUTPUT_DIR)

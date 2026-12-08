@@ -12,7 +12,7 @@ N_YTICKS = 4  # linear axis: 0, ..., largest whisker
 # Exact y-axis keys (MSE). The axis runs exactly from the first to the last key. None = choose from the data.
 #Y_TICKS = (0.04, 2, 100, 5000)
 # Y_TICKS = None
-Y_TICKS = (0, 400, 800, 1200, 1600)
+Y_TICKS = (0, 325, 650, 975, 1300)
 # Per-dataset overrides of Y_TICKS (dataset name -> keys, or None = choose from the data).
 Y_TICKS_BY_DATASET = {
     'spitz': (0, 500, 1000, 1500, 2000),

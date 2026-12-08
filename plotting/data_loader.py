@@ -177,9 +177,61 @@ def generate_sampled_reconstructions(data, num_samples=1000):
     return point_clouds, true_pts
 
 
-def compute_dataset_metrics(point_clouds, true_pts):
+def _circle_from(*pts):
+    """Smallest circle with the 1, 2 or 3 given 2D points on its boundary: (centre, radius).
+    Three collinear points: the circle on the two furthest apart."""
+    if len(pts) == 1:
+        return pts[0].copy(), 0.0
+    if len(pts) == 2:
+        c = (pts[0] + pts[1]) / 2.0
+        return c, float(np.linalg.norm(pts[0] - c))
+    a, b, c = pts
+    bx, by = b - a
+    cx, cy = c - a
+    det = 2.0 * (bx * cy - by * cx)
+    if abs(det) < 1e-12:  # collinear
+        return max((_circle_from(p, q) for p, q in ((a, b), (a, c), (b, c))), key=lambda t: t[1])
+    b2, c2 = bx * bx + by * by, cx * cx + cy * cy
+    centre = a + np.array([(cy * b2 - by * c2) / det, (bx * c2 - cx * b2) / det])
+    return centre, float(np.linalg.norm(a - centre))
+
+
+def min_enclosing_ball(points, seed=0):
+    """Smallest enclosing ball (circle) of 2D points: (centre, radius). Welzl's randomised incremental
+    algorithm (expected linear time), exact up to float rounding. Unlike the diameter midpoint, every point
+    is within the radius of the centre, and radius <= diameter / sqrt(3) in 2D (Jung's theorem).
+    Example from the review: (0,0), (2,0), (1,2) -> centre (1, 0.75), radius 1.25."""
+    p = np.unique(np.asarray(points, dtype=float), axis=0)
+    if p.shape[1] != 2:
+        raise NotImplementedError("min_enclosing_ball is implemented for 2D points only")
+    p = p[np.random.default_rng(seed).permutation(len(p))]
+    eps = 1e-9 * max(1.0, float(np.abs(p).max()))
+
+    def inside(c, r, q):
+        return np.linalg.norm(q - c) <= r + eps
+
+    c, r = _circle_from(p[0])
+    for i in range(1, len(p)):
+        if inside(c, r, p[i]):
+            continue
+        c, r = _circle_from(p[i])
+        for j in range(i):
+            if inside(c, r, p[j]):
+                continue
+            c, r = _circle_from(p[i], p[j])
+            for k in range(j):
+                if not inside(c, r, p[k]):
+                    c, r = _circle_from(p[i], p[j], p[k])
+    return c, r
+
+
+def compute_dataset_metrics(point_clouds, true_pts, ball=False):
+    """Per record: convex hull of its positions over all databases -> squared distance (/dims) of the truth to
+    the hull centroid and to the diameter midpoint, averaged over records: (centroid MSE, diameter MSE).
+    ball=True also returns the MSE of the smallest-enclosing-ball centre (min_enclosing_ball, computed on
+    the hull vertices, which have the same enclosing ball as the whole cloud) as a third value."""
     num_points = len(true_pts)
-    total_cent_mse, total_diam_mse, valid_count = 0.0, 0.0, 0
+    total_cent_mse, total_diam_mse, total_ball_mse, valid_count = 0.0, 0.0, 0.0, 0
 
     for i in range(num_points):
         cloud = np.array([run[i] for run in point_clouds])
@@ -213,8 +265,15 @@ def compute_dataset_metrics(point_clouds, true_pts):
 
         total_diam_mse += np.sum((midpoint - true_pts[i]) ** 2) / len(true_pts[i])
 
+        # Smallest enclosing ball centre
+        if ball:
+            centre, _ = min_enclosing_ball(vertices)
+            total_ball_mse += np.sum((centre - true_pts[i]) ** 2) / len(true_pts[i])
+
     if valid_count == 0:
-        return 0.0, 0.0
+        return (0.0, 0.0, 0.0) if ball else (0.0, 0.0)
+    if ball:
+        return total_cent_mse / valid_count, total_diam_mse / valid_count, total_ball_mse / valid_count
     return total_cent_mse / valid_count, total_diam_mse / valid_count
 
 
@@ -298,6 +357,7 @@ def load_convex_mse_data(base_dir, datasets, methods, distributions, grid="15x15
                          limits_grid="15x15_average", query_percents=(10.0, 20.0, 30.0)):
     """
     grid:        folder (and file-name suffix) of the Even Less / Remin runs, e.g. "15x15" or "50x50".
+    Returns nested[db][dist][method] = [(query, centroid MSE, diameter MSE, ball-centre MSE), ...].
     limits_grid: folder of the LAMa runs. The paper's 15x15 numbers came from "15x15_average" (not on this
                  machine); the 50x50 runs live in "50x50", the newer 15x15 runs in "15x15".
     """
@@ -325,8 +385,8 @@ def load_convex_mse_data(base_dir, datasets, methods, distributions, grid="15x15
 
     # 3. Unpack the flat results back into your nested dictionary
     for result_group in all_results:
-        for db, dist, method, query, c_mse, d_mse in result_group:
-            nested_data[db][dist][method].append((query, c_mse, d_mse))
+        for db, dist, method, query, c_mse, d_mse, b_mse in result_group:
+            nested_data[db][dist][method].append((query, c_mse, d_mse, b_mse))
 
     return nested_data
 
@@ -340,15 +400,15 @@ def _process_single_configuration(args):
         if meth in methods:
             true_pts, point_clouds = baseline_space(base_dir, grid, db, dist, meth, query)
             if point_clouds is not None:
-                c_mse, d_mse = compute_dataset_metrics(point_clouds, true_pts)
-                results.append((db, dist, meth, query, c_mse, d_mse))
+                c_mse, d_mse, b_mse = compute_dataset_metrics(point_clouds, true_pts, ball=True)
+                results.append((db, dist, meth, query, c_mse, d_mse, b_mse))
 
     # LAMa: every output database, as saved
     if "limits" in methods:
         true_pts, point_clouds = lama_space(base_dir, limits_grid, db, dist, query)
         if point_clouds is not None:
-            c_mse, d_mse = compute_dataset_metrics(point_clouds, true_pts)
-            results.append((db, dist, "limits", query, c_mse, d_mse))
+            c_mse, d_mse, b_mse = compute_dataset_metrics(point_clouds, true_pts, ball=True)
+            results.append((db, dist, "limits", query, c_mse, d_mse, b_mse))
 
     return results
 

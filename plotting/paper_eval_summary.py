@@ -1,6 +1,8 @@
 """
 Text summary of the realistic-case (sampled queries) results for writing Section 6.2 of the paper.
-Run from the plotting folder:  python paper_eval_summary.py [--grid 50x50] [--qs 1,2,3,5,10,20,30] > summary.md
+Run from the plotting folder:  python paper_eval_summary.py [--grid 50x50] [--qs 1,2,3,5,10,20,30] [-j 8] > summary.md
+Configs are scored in parallel (-j worker processes, default 8: a 1000-DB highway run needs ~1.1 GB per worker);
+progress goes to stderr.
 
 Reads only existing outputs in ../databases (never re-runs anything); a missing file is printed as MISSING.
 Every number is computed the same way as the figure / table it feeds:
@@ -15,12 +17,14 @@ LAMa's databases are scored as saved (no orientation from the truth; data_loader
 import argparse
 import json
 import os
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
 
-from data_loader import baseline_space, calculate_mse, compute_dataset_metrics, lama_space
+from data_loader import baseline_space, compute_dataset_metrics, lama_space
 from globals_vars import format_db_name
 
 BASE_DIR = "../databases"
@@ -63,25 +67,29 @@ def space(grid, db, dist, method, q):
     return baseline_space(BASE_DIR, grid, db, dist, method, q)
 
 
-def placements(clouds, true):
-    """Per record: (hull centroid, diameter midpoint) over all databases (as compute_dataset_metrics)."""
-    cents, mids = [], []
-    for i in range(len(true)):
-        u = np.unique(np.array([c[i] for c in clouds]), axis=0)
-        v = u
-        if len(u) > 2:
+def hull_stats(A, true):
+    """One convex hull per record over all databases (A: (#DBs, #records, dims)). Returns
+    (centroid MSE, diameter MSE) exactly as data_loader.compute_dataset_metrics, plus the max over records of
+    the Euclidean distance of the hull centroid / diameter midpoint to the truth (tab:output_quality)."""
+    cents, mids = np.empty_like(true), np.empty_like(true)
+    for i in range(true.shape[0]):
+        v = np.unique(A[:, i], axis=0)
+        if len(v) > 2:
             try:
-                v = u[ConvexHull(u).vertices]
+                v = v[ConvexHull(v).vertices]
             except Exception:
                 pass
-        cents.append(v.mean(0))
+        cents[i] = v.mean(0)
         if len(v) > 1:
             dm = cdist(v, v)
             a, b = np.unravel_index(dm.argmax(), dm.shape)
-            mids.append((v[a] + v[b]) / 2)
+            mids[i] = (v[a] + v[b]) / 2
         else:
-            mids.append(v[0])
-    return np.array(cents), np.array(mids)
+            mids[i] = v[0]
+    dc, dd = cents - true, mids - true
+    dims = true.shape[1]
+    return (float(np.mean(np.sum(dc ** 2, 1) / dims)), float(np.mean(np.sum(dd ** 2, 1) / dims)),
+            float(np.linalg.norm(dc, axis=1).max()), float(np.linalg.norm(dd, axis=1).max()))
 
 
 def config_stats(grid, db, dist, q, method):
@@ -89,13 +97,43 @@ def config_stats(grid, db, dist, q, method):
     if sp is None:
         return None
     true = np.asarray(true, dtype=float)
-    mses = np.array([calculate_mse(true, x) for x in sp])
-    cent, diam = compute_dataset_metrics(sp, true)
-    c, d = placements(sp, true)
-    return {"k": len(sp), "median": float(np.median(mses)), "q1": float(np.percentile(mses, 25)),
+    A = np.stack(sp).astype(float)
+    del sp
+    mses = np.mean(np.sum((A - true) ** 2, axis=2), axis=1)  # calculate_mse per database
+    cent, diam, eps_cent, eps_diam = hull_stats(A, true)
+    return {"k": len(A), "median": float(np.median(mses)), "q1": float(np.percentile(mses, 25)),
             "q3": float(np.percentile(mses, 75)), "cent": cent, "diam": diam,
-            "eps_cent": float(np.linalg.norm(c - true, axis=1).max()),
-            "eps_diam": float(np.linalg.norm(d - true, axis=1).max())}
+            "eps_cent": eps_cent, "eps_diam": eps_diam}
+
+
+def _job(args):
+    global BASE_DIR
+    BASE_DIR = args[0]
+    return args[1:], config_stats(*args[1:])
+
+
+def all_stats(keys, jobs):
+    """{(grid, db, dist, q, method): config_stats} for every key, in `jobs` processes (largest files first)."""
+    def size(k):
+        grid, db, dist, q, m = k
+        p = (f"{BASE_DIR}/{grid}/{db}/limits/{db}_{dist}_p{q / 100:g}_reconstruction.json" if m == "limits"
+             else "")
+        return os.path.getsize(p) if p and os.path.exists(p) else 0
+    keys = sorted(keys, key=size, reverse=True)
+    out = {}
+    if jobs <= 1:
+        for n, k in enumerate(keys, 1):
+            out[k] = config_stats(*k)
+            print(f"\r[{n}/{len(keys)}] {' '.join(map(str, k))}      ", end="", file=sys.stderr, flush=True)
+    else:
+        with ProcessPoolExecutor(jobs) as ex:
+            futs = [ex.submit(_job, (BASE_DIR,) + k) for k in keys]
+            for n, fu in enumerate(as_completed(futs), 1):
+                k, v = fu.result()
+                out[k] = v
+                print(f"\r[{n}/{len(keys)}] {' '.join(map(str, k))}      ", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+    return out
 
 
 def trend(vals):
@@ -119,13 +157,14 @@ def main():
     ap.add_argument("--datasets", default=",".join(DATASETS))
     ap.add_argument("--dists", default=",".join(DISTS))
     ap.add_argument("--no-highdim", action="store_true")
+    ap.add_argument("-j", "--jobs", type=int, default=8, help="worker processes (~1.1 GB each for big runs)")
     a = ap.parse_args()
     BASE_DIR = a.base_dir
     grid, qs = a.grid, [float(x) for x in a.qs.split(",")]
     dbs, dists = a.datasets.split(","), a.dists.split(",")
 
-    S = {(db, dist, q, m): config_stats(grid, db, dist, q, m)
-         for db in dbs for dist in dists for q in qs for m in METHODS}
+    R = all_stats([(grid, db, dist, q, m) for db in dbs for dist in dists for q in qs for m in METHODS], a.jobs)
+    S = {k[1:]: v for k, v in R.items()}
     g = lambda db, dist, q, m, key: (S[(db, dist, q, m)] or {}).get(key)
     present = [q for q in qs if any(S[(db, dist, q, "limits")] for db in dbs for dist in dists)]
 

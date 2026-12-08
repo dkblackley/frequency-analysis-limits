@@ -40,13 +40,22 @@ def hull_points(cloud):
     return centroid, mid
 
 
+def dump_3d_points(recon="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json",
+                   out="../figures/3d_recon/points_dump.json", points="best"):
+    """Write the JSON plot_3d_reconstruction reads; returns its path."""
+    args = argparse.Namespace(recon=recon, out=out, points=points)
+    return _dump(args)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--recon", default="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json")
     ap.add_argument("--out", default="../figures/3d_recon/points_dump.json")
     ap.add_argument("--points", choices=["best", "centroid", "diameter", "lowest-cost"], default="best")
-    args = ap.parse_args()
+    _dump(ap.parse_args())
 
+
+def _dump(args):
     with open(args.recon) as f:
         data = json.load(f)
     true = np.array([r["true"] for r in data[0]], dtype=float)
@@ -68,6 +77,7 @@ def main():
                    "method": choice, "mse": mse, "source": args.recon,
                    "num_databases": len(dbs)}, f)
     print("wrote", args.out)
+    return args.out
 
 
 if __name__ == "__main__":

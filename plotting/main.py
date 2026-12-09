@@ -238,13 +238,12 @@ if __name__ == "__main__":
     #     plot_lama_flat_distributions(BASE_DIR, db, OUTPUT_DIR)
 
     # # ---------------------------------------------------------
-    # # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance
-    # # ---------------------------------------------------------
-    # print("Generating LAMa TV-noise Histogram Plots...")
-    # for noise_dist in ["gaussian", "beta", "uniform"]:
-    #     for db in datasets:
-    #         plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, dist=noise_dist, noises=(0.01, 0.03, 0.05),
-    #                                       show_xlabel=(db == datasets[-1]))
+    # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance
+    # ---------------------------------------------------------
+    print("Generating LAMa TV-noise Histogram Plots...")
+    for noise_dist in ["gaussian", "beta", "uniform"]:
+        for db in datasets:
+            plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, grid="15x15", dist=noise_dist, noises=(0.01, 0.03, 0.05))
 
     # print("Generating 2D Spatial Reconstruction Plots...")
     # for db in datasets:
@@ -262,13 +261,13 @@ if __name__ == "__main__":
     #         labels=LABELS
     #     )
 
-    # ---------------------------------------------------------
-    # 3D Spatial Reconstruction Plots
-    # ---------------------------------------------------------
-    print("Generating 3D Spatial Reconstruction Plots...")
-    points_json = dump_3d_points(
-        recon="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json",
-        out="../figures/3d_recon/points_dump.json",
-        points="centroid",  # best | centroid | diameter | lowest-cost
-    )
-    plot_3d_reconstruction(points_json, OUTPUT_DIR)
+    # # ---------------------------------------------------------
+    # # 3D Spatial Reconstruction Plots
+    # # ---------------------------------------------------------
+    # print("Generating 3D Spatial Reconstruction Plots...")
+    # points_json = dump_3d_points(
+    #     recon="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json",
+    #     out="../figures/3d_recon/points_dump.json",
+    #     points="centroid",  # best | centroid | diameter | lowest-cost
+    # )
+    # plot_3d_reconstruction(points_json, OUTPUT_DIR)

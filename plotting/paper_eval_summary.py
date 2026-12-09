@@ -160,6 +160,8 @@ def main():
     ap.add_argument("--datasets", default=",".join(DATASETS))
     ap.add_argument("--dists", default=",".join(DISTS))
     ap.add_argument("--no-highdim", action="store_true")
+    ap.add_argument("--tab", default=None, help="dist,query for tab:output_quality (e.g. gaussian,5); "
+                    "default: per dataset, the LAMa config with the lowest ball MSE")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="worker processes (~1.1 GB each for big runs)")
     a = ap.parse_args()
     BASE_DIR = a.base_dir
@@ -278,7 +280,7 @@ def main():
         if not cands:
             rows.append([format_db_name(db)] + [M] * (2 + 5 * len(METHODS)))
             continue
-        _, d, q = min(cands)
+        _, d, q = min(cands) if not a.tab else (None, a.tab.split(",")[0], float(a.tab.split(",")[1]))
         row, trow = [format_db_name(db), d, f"{q:g}%"], [format_db_name(db), d.capitalize(), f"{q:g}\\%"]
         for m in METHODS:
             vals = [g(db, d, q, m, k) for k in keys]

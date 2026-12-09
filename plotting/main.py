@@ -238,12 +238,16 @@ if __name__ == "__main__":
     #     plot_lama_flat_distributions(BASE_DIR, db, OUTPUT_DIR)
 
     # # ---------------------------------------------------------
-    # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance
-    # ---------------------------------------------------------
-    print("Generating LAMa TV-noise Histogram Plots...")
-    for noise_dist in ["gaussian", "beta", "uniform"]:
-        for db in datasets:
-            plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, grid="15x15", dist=noise_dist, noises=(0.01, 0.03, 0.05))
+    # # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance
+    # # ---------------------------------------------------------
+    # print("Generating LAMa TV-noise Histogram Plots...")
+    # # One figure per distribution, one row per dataset; Spitz on top (TV titles), Paris at the bottom (x label)
+    # # Written to OUTPUT_DIR/tv_noise_hist/histogram_<db>_<dist>_tv.pdf
+    # tv_rows = ["spitz", "busstop", "cali", "drink", "highway", "shopparis"]
+    # for noise_dist in ["uniform", "gaussian", "beta"]:
+    #     for db in tv_rows:
+    #         plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, dist=noise_dist, noises=(0.01, 0.03, 0.05),
+    #                                       show_header=(db == tv_rows[0]), show_xlabel=(db == tv_rows[-1]))
 
     # print("Generating 2D Spatial Reconstruction Plots...")
     # for db in datasets:

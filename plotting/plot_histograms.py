@@ -193,3 +193,75 @@ def plot_lama_flat_distributions(base_dir, dataset, output_dir):
     filename = f'histogram_{dataset}_lama_flat.pdf'
     plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
     plt.close(fig)
+
+def plot_lama_noise_distributions(base_dir, dataset, output_dir, dist="gaussian", noises=(0.01, 0.03, 0.05),
+                                  grid="15x15", show_xlabel=True):
+    """Like plot_lama_flat_distributions, but one column per TV distance of the known query distribution
+    from the true one (perfect-setting noise sweep, results <dataset>_<dist>_p1_noise<tv>)."""
+    noise_to_mse = {}
+
+    for noise in noises:
+        path = f"{base_dir}/{grid}/{dataset}/limits/{dataset}_{dist}_p1_noise{noise:g}_reconstruction.json"
+        if not os.path.exists(path):
+            print(f"[SKIP] LAMa noise data not found: {path}")
+            continue
+
+        with open(path, 'r') as f:
+            all_data = json.load(f)
+
+        noise_to_mse[noise] = [calculate_mse([p["true"] for p in run], [p["reconstructed"] for p in run])
+                               for run in all_data]
+        print(f"{dataset} {dist} TV {noise:g}: {len(all_data)} DBs, "
+              f"min MSE {min(noise_to_mse[noise]):.2f}, max MSE {max(noise_to_mse[noise]):.2f}")
+
+    if not noise_to_mse:
+        return
+
+    plot_noises = [n for n in noises if n in noise_to_mse]
+    fig, axes = plt.subplots(1, len(plot_noises), figsize=(11 * len(plot_noises) + 2, 11), sharey=False)
+    axes = [axes] if len(plot_noises) == 1 else axes.flatten()
+
+    fig.set_layout_engine(None)
+    lama_color = '#0072B2'
+
+    for i, (ax, noise) in enumerate(zip(axes, plot_noises)):
+        mses = noise_to_mse[noise]
+        local_max_mse = max(mses)
+        all_zero = local_max_mse <= 0.0
+        local_max_mse = 1.0 if all_zero else local_max_mse * 1.05
+
+        bins = np.linspace(0.0, local_max_mse, 7)
+        ax.hist(mses, bins=bins, color=lama_color, alpha=0.55, edgecolor=lama_color, linewidth=2, rwidth=0.9)
+
+        ax.set_title(f'TV {noise:g}', fontsize=FONT_SIZE + 25, loc='center', x=0.55)
+
+        if show_xlabel and i == len(plot_noises) // 2:
+            ax.set_xlabel('MSE', fontsize=FONT_SIZE + 30)
+
+        if i == 0:
+            ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE - 1, y=0.4)
+
+        ax.tick_params(axis='x', labelsize=FONT_SIZE - 10)
+        ax.tick_params(axis='y', labelsize=FONT_SIZE - 10)
+
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+        ax.yaxis.set_major_formatter(FuncFormatter(format_y_axis))
+
+        if all_zero:
+            # Every reconstruction is exact: show a 0..1 axis instead of a degenerate one
+            ax.set_xticks([0.0, 0.5, 1.0])
+            ax.set_xticklabels(['0', '0.5', '1'], fontsize=FONT_SIZE - 10)
+        else:
+            ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+            ax.xaxis.set_major_formatter(FuncFormatter(format_y_axis))
+
+        ax.grid(axis='y', linestyle='--', alpha=0.7)
+
+    fig.text(0.03, 0.55, format_db_name(dataset), va='center', ha='center',
+             rotation='vertical', fontsize=FONT_SIZE + 10, fontweight='bold')
+
+    plt.subplots_adjust(left=0.16, bottom=0.4, top=0.75, wspace=0.3, right=1.0)
+
+    filename = f'histogram_{dataset}_lama_noise_{dist}.pdf'
+    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
+    plt.close(fig)

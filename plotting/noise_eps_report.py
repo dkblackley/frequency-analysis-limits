@@ -46,6 +46,9 @@ def main():
                     cells.append("—")
                     continue
                 n = r.get("number_of_databases")
+                if n is None:  # old results: count the DBs in the reconstruction JSON
+                    recon = load(f"{a.base}/{a.grid}/{db}/limits/{db}_{dist}_p1_noise{tv:g}_reconstruction.json")
+                    n = len(recon) if recon is not None else None
                 tin = r.get("true_db_in_output")
                 if r.get("query_order") != "sorted":
                     flags.add("old (unsorted) run")

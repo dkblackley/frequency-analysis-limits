@@ -10,7 +10,7 @@ from data_loader import build_box_data, load_grid_mse_data, load_convex_mse_data
 from plot_boxplots_mse import plot_mse_boxplots
 from plot_grid_mse import plot_grid_by_mse
 from plot_convex_mse import plot_convex_mse
-from plot_histograms import plot_reconstruction_histograms, plot_lama_flat_distributions
+from plot_histograms import plot_reconstruction_histograms, plot_lama_flat_distributions, plot_lama_noise_distributions
 from plot_falzon import plot_falzon_histograms
 from plot_falzon_any import plot_falzon_any_histograms
 from plot_falzon_guarantees import plot_falzon_guarantees
@@ -236,6 +236,15 @@ if __name__ == "__main__":
     # print("Generating LAMa Flat Distribution Plots...")
     # for db in datasets:
     #     plot_lama_flat_distributions(BASE_DIR, db, OUTPUT_DIR)
+
+    # # ---------------------------------------------------------
+    # # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance
+    # # ---------------------------------------------------------
+    # print("Generating LAMa TV-noise Histogram Plots...")
+    # for noise_dist in ["gaussian", "beta", "uniform"]:
+    #     for db in datasets:
+    #         plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, dist=noise_dist, noises=(0.01, 0.03, 0.05),
+    #                                       show_xlabel=(db == datasets[-1]))
 
     # print("Generating 2D Spatial Reconstruction Plots...")
     # for db in datasets:

@@ -195,9 +195,12 @@ def plot_lama_flat_distributions(base_dir, dataset, output_dir):
     plt.close(fig)
 
 def plot_lama_noise_distributions(base_dir, dataset, output_dir, dist="gaussian", noises=(0.01, 0.03, 0.05),
-                                  grid="15x15", show_xlabel=True):
+                                  grid="15x15", show_header=True, show_xlabel=True,
+                                  subdir="tv_noise_hist"):
     """Like plot_lama_flat_distributions, but one column per TV distance of the known query distribution
-    from the true one (perfect-setting noise sweep, results <dataset>_<dist>_p1_noise<tv>)."""
+    from the true one (perfect-setting noise sweep, results <dataset>_<dist>_p1_noise<tv>).
+    One row per call: stack the datasets of one distribution into one figure, with show_header on the top row
+    (TV titles) and show_xlabel on the bottom row. Saved to <output_dir>/<subdir>/histogram_<dataset>_<dist>_tv.pdf."""
     noise_to_mse = {}
 
     for noise in noises:
@@ -233,7 +236,8 @@ def plot_lama_noise_distributions(base_dir, dataset, output_dir, dist="gaussian"
         bins = np.linspace(0.0, local_max_mse, 7)
         ax.hist(mses, bins=bins, color=lama_color, alpha=0.55, edgecolor=lama_color, linewidth=2, rwidth=0.9)
 
-        ax.set_title(f'TV {noise:g}', fontsize=FONT_SIZE + 25, loc='center', x=0.55)
+        if show_header:
+            ax.set_title(f'TV {noise:g}', fontsize=FONT_SIZE + 25, loc='center', x=0.55)
 
         if show_xlabel and i == len(plot_noises) // 2:
             ax.set_xlabel('MSE', fontsize=FONT_SIZE + 30)
@@ -252,7 +256,9 @@ def plot_lama_noise_distributions(base_dir, dataset, output_dir, dist="gaussian"
             ax.set_xticks([0.0, 0.5, 1.0])
             ax.set_xticklabels(['0', '0.5', '1'], fontsize=FONT_SIZE - 10)
         else:
-            ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+            # MSE < 1 (a few records off by one cell): integer ticks would leave only 0
+            ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True) if local_max_mse > 4
+                                       else MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
             ax.xaxis.set_major_formatter(FuncFormatter(format_y_axis))
 
         ax.grid(axis='y', linestyle='--', alpha=0.7)
@@ -262,6 +268,8 @@ def plot_lama_noise_distributions(base_dir, dataset, output_dir, dist="gaussian"
 
     plt.subplots_adjust(left=0.16, bottom=0.4, top=0.75, wspace=0.3, right=1.0)
 
-    filename = f'histogram_{dataset}_lama_noise_{dist}.pdf'
-    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
+    out_dir = os.path.join(output_dir, subdir)
+    os.makedirs(out_dir, exist_ok=True)
+    filename = f'histogram_{dataset}_{dist}_tv.pdf'
+    plt.savefig(os.path.join(out_dir, filename), format='pdf', bbox_inches='tight')
     plt.close(fig)

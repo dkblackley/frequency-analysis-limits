@@ -48,6 +48,7 @@ tests/integration.rs        End-to-end tests on small DBs. NOTE: end_to_end_samp
                             table-based sampled path itself, not lama_attack / lazy_lns.
 plotting/                   Python plots/tables for the paper (see "Plotting" below).
 run_me.sh                   Cluster driver (hopper): pull, build, submit missing configs, track resources.
+merge_runs.py               Merges the RUNS (4) runs of a 2D sampled config into <grid>/ (run_me.sh calls it).
 delete_results.sh           Permanently deletes LAMa sampled results (limits/ only, <grid>/ + any leftover <grid>_run* dir +
                             archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
                             (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
@@ -135,7 +136,11 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
       DIFFERENT assignment keeping every touched pair within eps (values in shuffled order) and records
       every distinct database, until `--lns-outputs` (1000) are found or the deadline passes.
     - output: the distinct fully consistent databases sorted by total error (index 0 = lowest error). If
-      none were found: the restarts' best databases, flagged `output_is_consistent: false`.
+      none were found: the restarts' best databases, flagged `output_is_consistent: false`; with
+      `--require-consistent` (run_me.sh passes it for every 2D run, since 2026-12-09) NOTHING is written
+      instead (AttackOutcome::Inconsistent): main.rs reruns the whole pipeline (new query sample) while
+      --lns-hours has time left, then exits with code 3 so slurm says FAILED and run_me.sh resubmits.
+      High-dim runs still write inconsistent output. The symmetry pick runs before this check (unchanged).
     - also scores the TRUE database under the same objective (`true_db_*` fields), and records
       `centroid_mse` / `mean_db_mse` / `first_db_mse` to the truth (info only, no alignment).
     - symmetry pick (since 2026-11-20, `pick_symmetry`; `--no-symmetry-pick` off, `--symmetry-secs` 600,
@@ -173,7 +178,11 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
   - sampled: `<name>_<dist>_p<q>_reconstruction.json` and `results_<name>_<dist>_p<q>.json`, q in Rust f64
     Display (0.01, 0.1, 0.3; 1.0 -> "1").
   - noisy distribution: `..._p1_noise<tv>...` (15x15 TV sweep).
-  - 2D sampled: ONE run per config in `50x50/<name>/limits/`. Nov 18 - Dec 2 there were 3 runs per config
+  - 2D sampled (since 2026-12-09, after deleting every 2D sampled result): RUNS = 4 runs per config in
+    `50x50_run{1..4}/<name>/limits/`, each --lns-outputs 250 --require-consistent, merged round-robin
+    (deduplicated, cut at 1000) by merge_runs.py into `50x50/<name>/limits/` (`merged_from`: databases used
+    per run). Each run has its own query sample / eps and picks its own orientation (symmetry pick).
+    History: Dec 3 - Dec 9 ONE run per config. Nov 18 - Dec 2 there were 3 runs per config
     in `50x50_run{1,2,3}` merged round-robin; on 2026-12-03 every merged result (55) was replaced by the ONE
     run with the lowest oriented mean MSE to the TRUTH (user's choice; consistent runs first) and the other
     copies deleted (one-off script promote_best_run.py, since removed). Those results carry
@@ -219,10 +228,12 @@ TIMEOUT -> 2x time (a run that hit its LNS deadline before 1000 outputs is NOT r
 (runs converge in < 1 h or stall). High-dim limits: nh 24 h, grid 2-3D 4 h, 4D 12 h,
 5D 24 h, 6D 48 h. The LNS gets
 85% of the limit minus 15 min, so jobs normally finish and write results. Re-run run_me.sh to resubmit
-whatever failed; it never deletes results. Since 2026-12-03 every config is ONE run (no run dirs, no merging,
-RUNS/ONLY_LOW removed) aiming at 1000 outputs: a consistent pair-LNS result is DONE whatever its count;
-no result / inconsistent is resubmitted, at most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per config
-(counted from logs/run_me/since; delete_results.sh resets the count). Partitions: normal (7 days, 180 GB+ nodes),
+whatever failed; it never deletes results. Since 2026-12-09 every 2D sampled config is RUNS = 4 runs
+(250 outputs each, --require-consistent; RUNS=1 = single run into 50x50/) merged by merge_runs.py once no run
+is queued and every run has a result or gave up; noise and high-dim configs are ONE run aiming at 1000. A run
+with a (consistent) pair-LNS result is DONE whatever its count; no result / inconsistent is resubmitted, at
+most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per run (counted from logs/run_me/since; delete_results.sh
+resets the count, `-n all -d all -p all` wipes every 2D sampled result). Partitions: normal (7 days, 180 GB+ nodes),
 bigmem (12 x 1 TB, 8 x 2 TB, 2 x 4 TB; MaxMemPerNode unlimited, no QOS memory cap; <= 1900G fits any >= 2 TB node).
 5D/6D status (2026-12-07): 6D never wrote a result (30%: t = 1 start failed 8 x 3.2 h at 250 GB; 1%: start failed
 twice, OOM at 400 GB; 0.1%: OOM at 400 GB before the start); 5D 1%/2% inconsistent after ~58 h LNS, outputs at
@@ -262,10 +273,17 @@ Python needs numpy, scipy, matplotlib, tqdm (no system env has scipy; make a ven
   diameter and mass centroid. oriented=False / other --baseline-space = raw (appendix), described next.
   Probabilistic tables (2b, 4), box plots and load_convex_mse_data: each method's 'reconstruction space' =
   LAMa's output DBs (<= 1000, as many as the run produced) vs 1000 DBs per baseline from
-  data_loader.grid_placement_space (since 2026-11-19): the embedding's bbox scaled to any w x h cells
-  (w, h = 1..N, independent), optional reflection, rotation by any whole degree, whole-cell shift, rounded;
-  placements with a record off the grid are rejected, so the draw is uniform over all on-grid placements
-  (this favours small boxes: many more shifts). No plaintext used. Seeded per config. Columns: mean MSE
+  data_loader.fit_placement_space (DEFAULT since 2026-12-09; baseline_space(space="fit"), working_rebuttal
+  --baseline-space fit): raw embedding, random reflection, rotation 0..359, shift = pushed 0..N-1 cells from
+  a random grid corner; the scale is NOT drawn on its own, it is the largest that still fits after the shift
+  ("selected as part of the shift": a push of N-1 both ways = a 1 x 1 box; median box side ~15 at 50x50).
+  Why: with an independent scale draw (old grid_placement_space, uniform over all on-grid placements, w, h =
+  1..N independent; still space="uniform" / --baseline-space grid) the space is mostly shrunken copies, and a
+  copy at scale s in a wrong orientation scores ~(1 + s^2) C under per-DB MSE (C = all records at the grid
+  centre), so shrinking alone beat LAMa's true-scale mirror images (~2C each) under uniform. Uniform 1/2/5%
+  medians (Dec 9): old space ~1.5-1.8C (drink ~2.1C), fit space 1.9-2.5C (drink ~3.1C), LAMa in all 8 images
+  2.0C. Making box sizes equally likely (w, h first) did NOT help (~1.6C). No plaintext used. Seeded per
+  config. Columns: mean MSE
   (not /dims), hull centroid, hull diameter, mass centroid (mean position over all DBs) MSE (all three /dims),
   plus a "Does LAMa win?" summary. working_rebuttal.py --baseline-space boxes|sweep = the older spaces;
   --datasets/--dists filter. Box-plot JSON: build_box_data -> figures/box/<db>_50x50_mse_distribution_boxplot.json.

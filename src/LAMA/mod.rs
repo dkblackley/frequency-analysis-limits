@@ -32,11 +32,14 @@ pub mod translator;
 pub mod utility;
 
 /// What lama_attack did. RestartNeeded: Pumpkin found no t = 1 start (sampled setting); the caller
-/// reruns the whole pipeline, which draws a new query sample.
+/// reruns the whole pipeline, which draws a new query sample. Inconsistent: the pair LNS found no fully
+/// consistent database and --require-consistent was set, so nothing was written; the caller reruns the
+/// pipeline if time is left, otherwise exits non-zero (run_me.sh resubmits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackOutcome {
     Finished,
     RestartNeeded,
+    Inconsistent,
     Failed,
 }
 
@@ -67,11 +70,15 @@ pub struct SampledSearch {
     pub symmetry_pick: bool,
     /// Wall-clock budget of the symmetry pick in seconds (runs after the LNS deadline)
     pub symmetry_secs: f64,
+    /// Sampled setting: if no fully consistent database is found, write NOTHING and return
+    /// AttackOutcome::Inconsistent (--require-consistent; run_me.sh passes it for 2D runs only).
+    /// Default off: the restarts' best databases are written, flagged output_is_consistent = false.
+    pub require_consistent: bool,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0 }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false }
     }
 }
 
@@ -421,6 +428,11 @@ pub fn lama_attack(
         if found.is_empty() {
             error!("Pair LNS found no reconstruction at all");
             return AttackOutcome::Failed;
+        }
+        if sampled_search.require_consistent && !summary.output_is_consistent {
+            error!("Pair LNS found no fully consistent database (best: {} pairs outside eps); \
+                    --require-consistent: nothing written", summary.best_pairs_outside);
+            return AttackOutcome::Inconsistent;
         }
         translator.metadata.recons_per_t.insert(2, found.len());
         responses = enc_of_var

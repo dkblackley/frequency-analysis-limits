@@ -106,6 +106,13 @@ pub struct Args {
     /// 8 orientations of the best output in parallel, half collecting outputs around the winner)
     #[arg(long, default_value = "600")]
     symmetry_secs: f64,
+
+    /// Sampled setting: never write an inconsistent output. If the pair LNS ends without a fully
+    /// consistent database, nothing is written and the whole pipeline is rerun (new query sample) while
+    /// --lns-hours has time left; if none does, the process exits with code 3 (slurm: FAILED), so
+    /// run_me.sh resubmits. run_me.sh passes it for 2D runs; high-dim runs still write inconsistent output
+    #[arg(long)]
+    require_consistent: bool,
 }
 
 fn main() {
@@ -126,12 +133,13 @@ fn main() {
 
     if !args.skip_lama {
         let job_start = std::time::Instant::now();
+        let mut written = false;
         for attempt in 1..=args.max_pipeline_attempts.max(1) {
             // later attempts only get what is left of the LNS budget, so the job still ends in time
             let lns_hours = if args.lns_hours > 0.0 {
                 let left = args.lns_hours - job_start.elapsed().as_secs_f64() / 3600.0;
                 if left <= 0.0 {
-                    error!("No LNS time left for pipeline attempt {attempt}; giving up");
+                    error!("No LNS time left for pipeline attempt {attempt}; giving up (nothing written)");
                     break;
                 }
                 left
@@ -160,16 +168,24 @@ fn main() {
                     lazy_pairs: args.lazy_pairs,
                     symmetry_pick: !args.no_symmetry_pick,
                     symmetry_secs: args.symmetry_secs,
+                    require_consistent: args.require_consistent,
                 },
             );
-            if outcome != AttackOutcome::RestartNeeded {
-                break;
+            match outcome {
+                AttackOutcome::Finished => { written = true; break; }
+                AttackOutcome::Failed => break,
+                AttackOutcome::RestartNeeded | AttackOutcome::Inconsistent => {}
             }
+            let why = if outcome == AttackOutcome::Inconsistent { "no consistent database" } else { "no t = 1 start" };
             if attempt == args.max_pipeline_attempts.max(1) {
-                error!("Pumpkin found no t = 1 start in {attempt} pipeline attempts; giving up (nothing written)");
+                error!("{why} in {attempt} pipeline attempts; giving up (nothing written)");
             } else {
-                info!("Restarting the whole pipeline (attempt {} of {})", attempt + 1, args.max_pipeline_attempts);
+                info!("{why}: restarting the whole pipeline (attempt {} of {})", attempt + 1, args.max_pipeline_attempts);
             }
+        }
+        if args.require_consistent && !written {
+            error!("--require-consistent and no consistent result was written: exit code 3 so the job is retried");
+            std::process::exit(3);
         }
     }
 

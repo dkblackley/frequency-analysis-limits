@@ -140,17 +140,17 @@ if __name__ == "__main__":
     # y-axis keys: N_YTICKS / Y_TICKS / Y_TICKS_BY_DATASET at the top of plot_convex_mse.py.
     # Lines: centroid (solid), diameter midpoint (dashed), smallest-enclosing-ball centre (dotted).
     # ---------------------------------------------------------
-    # print("Loading nested data for Convex Hull metrics (50x50)...")
-    # convex_50 = load_convex_mse_data(BASE_DIR, datasets, methods, distributions,
-    #                                  grid="50x50", limits_grid="50x50", query_percents=query_percents_50)
-    # print("Generating Convex Hull Query % vs MSE plots (50x50)...")
-    # for db in datasets:
-    #     plot_convex_mse(convex_50, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS,
-    #                     grid_tag="_50x50", xticks=query_percents_50, xscale="category")
+    print("Loading nested data for Convex Hull metrics (50x50)...")
+    convex_50 = load_convex_mse_data(BASE_DIR, datasets, methods, distributions,
+                                     grid="50x50", limits_grid="50x50", query_percents=query_percents_50)
+    print("Generating Convex Hull Query % vs MSE plots (50x50)...")
+    for db in datasets:
+        plot_convex_mse(convex_50, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS,
+                        grid_tag="_50x50", xticks=query_percents_50, xscale="category")
 
     # BOX PLOTS (50x50): MSE of every database in each method's reconstruction space.
     # LAMa = its output DBs as saved (orientation picked by Rust from leakage; data_loader ORIENTATION note);
-    # Even Less / Remin = grid_placement_space (1000 placements, no truth). JSON rebuilt each run.
+    # Even Less / Remin = fit_placement_space (1000 placements, scale = largest that fits, no truth). JSON rebuilt each run.
     # print("Generating Box Plots...")
     # os.makedirs("../figures/box", exist_ok=True)
     # # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,

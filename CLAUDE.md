@@ -281,7 +281,9 @@ Python needs numpy, scipy, matplotlib, tqdm (no system env has scipy; make a ven
   Probabilistic tables (2b, 4), box plots and load_convex_mse_data: each method's 'reconstruction space' =
   LAMa's output DBs (<= 1000, as many as the run produced) vs 1000 DBs per baseline from
   data_loader.fit_placement_space (DEFAULT since 2026-12-09; baseline_space(space="fit"), working_rebuttal
-  --baseline-space fit): raw embedding, random reflection, rotation 0..359, shift = pushed 0..N-1 cells from
+  --baseline-space fit): raw embedding, random horizontal flip (+ 180 degrees = vertical flip, so none
+  separately), rotation 0, 10, ..., 350 (10-degree steps since 2026-12-10;
+  1-degree steps gave practically the same numbers), shift = pushed 0..N-1 cells from
   a random grid corner; the scale is NOT drawn on its own, it is the largest that still fits after the shift
   ("selected as part of the shift": a push of N-1 both ways = a 1 x 1 box; median box side ~15 at 50x50).
   Why: with an independent scale draw (old grid_placement_space, uniform over all on-grid placements, w, h =
@@ -290,7 +292,8 @@ Python needs numpy, scipy, matplotlib, tqdm (no system env has scipy; make a ven
   centre), so shrinking alone beat LAMa's true-scale mirror images (~2C each) under uniform. Uniform 1/2/5%
   medians (Dec 9): old space ~1.5-1.8C (drink ~2.1C), fit space 1.9-2.5C (drink ~3.1C), LAMa in all 8 images
   2.0C. Making box sizes equally likely (w, h first) did NOT help (~1.6C). No plaintext used. Seeded per
-  config. Columns: mean MSE
+  config (crc32 of the config name; before 2026-12-10 every config got the SAME seed, because
+  int.from_bytes(name, "little") % 2**32 kept only the first 4 characters "50x5"). Columns: mean MSE
   (not /dims), hull centroid, hull diameter, mass centroid (mean position over all DBs) MSE (all three /dims),
   plus a "Does LAMa win?" summary. working_rebuttal.py --baseline-space boxes|sweep = the older spaces;
   --datasets/--dists filter. Box-plot JSON: build_box_data -> figures/box/<db>_50x50_mse_distribution_boxplot.json.

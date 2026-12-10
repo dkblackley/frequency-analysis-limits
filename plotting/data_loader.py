@@ -1,6 +1,7 @@
 import os
 import json
 import random
+import zlib
 import numpy as np
 from scipy.spatial import ConvexHull, distance_matrix
 from tqdm import tqdm
@@ -109,6 +110,7 @@ def load_grid_mse_data(base_dir, datasets, methods, distributions, grid_sizes):
 
 def grid_placement_space(embedding, n, num_samples=1000, seed=0, keep_aspect=False):
     """
+    OLD default (baseline_space(..., space="uniform")); fit_placement_space is the default now.
     A baseline's (Even Less / Remin) reconstruction space on an n x n grid, without using any plaintext:
     num_samples databases drawn uniformly from every placement of its embedding that lies on the grid.
 
@@ -153,10 +155,66 @@ def grid_placement_space(embedding, n, num_samples=1000, seed=0, keep_aspect=Fal
     return clouds
 
 
+def fit_placement_space(embedding, n, num_samples=1000, seed=0, rot_step=10):
+    """
+    DEFAULT reconstruction space of a baseline (Even Less / Remin) on an n x n grid, without using any
+    plaintext: num_samples placements of its RAW embedding (no Procrustes), each drawn as
+      1. horizontal flip (x -> -x) with probability 1/2. No separate vertical flip: horizontal flip + a
+         180-degree rotation IS a vertical flip ((x, y) -> (-x, y) -> (x, -y)), so 2. already gives it
+         (checked 2026-12-10: adding one changed nothing beyond seed noise, 10 seeds);
+      2. rotation by theta in {0, 10, ..., 350} degrees (rot_step = 10), uniformly (with 1., every
+         orientation is covered: + 180 = vertical flip, + 90 / 270 = the diagonal flips);
+      3. shift: the shape is pushed (ox, oy) cells away from a grid corner, ox, oy uniform in 0..n-1, the
+         corner uniform among the four (a push to the right anchors at the left edge, a push to the left at
+         the right edge, likewise up / down);
+      4. scale: the LARGEST that still fits in the grid after that shift (the embedding's aspect ratio kept),
+         then every coordinate rounded down to its grid cell (towards the anchor corner).
+    The scale is not drawn on its own: it is selected naturally as part of the other transformations. No shift
+    leaves room for the whole grid; a push of 49 across and 49 up leaves room for a single cell, so that
+    placement is a 1 x 1 box. Every scale from 1 x 1 to n x n still occurs, at the rate the shifts (and
+    rotations) leave room for it. Example: pushed 10 right from the lower-left corner, no rotation -> the
+    embedding squeezed into the 40 x 40 box x in 11..50, y in 1..40 (square embedding).
+    Why not an independent scale draw (grid_placement_space): that space is mostly shrunken copies (there are
+    many more small boxes/shifts than large ones). Under per-database MSE a copy scaled by s in a wrong
+    orientation scores about (1 + s^2) C (C = every record at the grid centre), so shrinking alone lowers it,
+    down to C for a collapse into one spot, while carrying no information about the database.
+    rot_step: rotation angles 0, rot_step, 2 rot_step, ... < 360 (default 10: 36 angles; 1 degree gave
+    practically the same numbers, see the 30-degree test of 2026-12-10).
+    Returns a list of (len(embedding), 2) float arrays with integer values in 1..n.
+    """
+    e = np.asarray(embedding, dtype=float)
+    e = e - e.mean(axis=0)
+    rng = np.random.default_rng(seed)
+    clouds = []
+    for _ in range(num_samples):
+        x, y = e[:, 0], e[:, 1]
+        if rng.integers(0, 2):  # horizontal flip; with the 180-degree rotation below = a vertical flip
+            x = -x
+        rad = np.radians(rot_step * rng.integers(0, -(-360 // rot_step)))
+        c, s = np.cos(rad), np.sin(rad)
+        px, py = x * c - y * s, x * s + y * c
+        px, py = px - px.min(), py - py.min()  # rotated shape's lower-left corner at 0
+        ex, ey = max(px.max(), 1e-12), max(py.max(), 1e-12)
+        ox, oy = rng.integers(0, n), rng.integers(0, n)
+        # Shift, then scale to ALL the space the shift leaves (no separate scale draw). Every scale from 1 x 1
+        # to the full grid is still possible: the scale follows from the shift (push 0 -> full grid, push
+        # n-1 -> one cell). Do NOT add a second random scale on top (e.g. 100/75/50/25% of this, tried
+        # 2026-12-10): that would punish the scale twice and shrunken copies score better under per-DB MSE
+        # (smaller spread, see the docstring), which made Even Less / Remin ~5% better on mean MSE.
+        k = min((n - 1 - ox) / ex, (n - 1 - oy) / ey)  # largest scale that fits from the corner
+        cx, cy = 1 + ox + np.floor(px * k + 1e-9), 1 + oy + np.floor(py * k + 1e-9)  # from the lower-left
+        if rng.integers(0, 2):  # anchor at the right edge instead (mirror the placement left-right)
+            cx = n + 1 - cx
+        if rng.integers(0, 2):  # anchor at the top edge instead
+            cy = n + 1 - cy
+        clouds.append(np.column_stack((cx, cy)))
+    return clouds
+
+
 def generate_sampled_reconstructions(data, num_samples=1000):
     """LEGACY (the paper's Table II): sweeps the RAW embedding coordinates, which are NOT on the grid
     (Remin ~ +-15, Even Less ~ +-1), so its centroid/diameter MSE is just the distance of the truth to the
-    origin. Use grid_placement_space instead. Kept only for working_rebuttal.py --original-sweep."""
+    origin. Use fit_placement_space instead. Kept only for working_rebuttal.py --original-sweep."""
     point_clouds = []
     true_pts = np.array([p['true'] for p in data])
     recon_pts = np.array([p['reconstructed'] for p in data])
@@ -291,7 +349,7 @@ def mass_centroid_mse(point_clouds, true_pts):
 # Rust symmetry pick (lazy_lns.rs pick_symmetry, leakage only) writes them in its chosen orientation; sampled
 # results from before it were put in their best grid symmetry TO THE TRUTH once, in place, by
 # orient_old_results.py (their query sample was not saved, so the leakage-only pick cannot be redone).
-# Even Less / Remin: grid_placement_space (every rotation/flip/scale/shift, no truth).
+# Even Less / Remin: fit_placement_space (every rotation/flip/shift, scale = largest that fits; no truth).
 # =========================================================
 
 def baseline_path(base_dir, grid, db, dist, method, query_pct):
@@ -299,9 +357,12 @@ def baseline_path(base_dir, grid, db, dist, method, query_pct):
     return f"{base_dir}/{grid}/{db}/{method}/{db}_prob{float(query_pct)}_{dist}_{grid}_{tag}.json"
 
 
-def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=1000, keep_aspect=False):
+def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=1000, keep_aspect=False,
+                   space="fit"):
     """(true (n,2), reconstruction space of the baseline's embedding), or (None, None) if the file is missing.
-    grid_placement_space: every rotation/flip/scale/shift, no truth used. Seeded from the config name, so
+    space="fit" (default): fit_placement_space (every rotation/flip/shift; the scale is selected as part of the
+    shift, the largest that fits). space="uniform": grid_placement_space (uniform over every placement, scale
+    drawn independently; keep_aspect applies to it only). No truth used. Seeded from the config name, so
     reruns are identical."""
     try:
         with open(baseline_path(base_dir, grid, db, dist, method, query_pct)) as f:
@@ -310,9 +371,13 @@ def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=1000
         return None, None
     if not data:
         return None, None
-    seed = int.from_bytes(f"{grid} {db} {dist} {method} {query_pct}".encode(), "little") % (2 ** 32)
+    # crc32, not int.from_bytes(..., "little") % 2**32: that kept only the first 4 characters ("50x5"), so
+    # every config got the same seed (fixed 2026-12-10)
+    seed = zlib.crc32(f"{grid} {db} {dist} {method} {query_pct}".encode())
     true = np.array([p["true"] for p in data], dtype=float)
     emb, n = [p["reconstructed"] for p in data], int(grid.split("x")[0])
+    if space == "fit":
+        return true, fit_placement_space(emb, n, num_samples=num_samples, seed=seed)
     return true, grid_placement_space(emb, n, num_samples=num_samples, seed=seed, keep_aspect=keep_aspect)
 
 
@@ -395,7 +460,7 @@ def _process_single_configuration(args):
     db, dist, query, base_dir, data_dir, methods, grid, limits_grid = args
     results = []
 
-    # Even Less / Remin: grid_placement_space
+    # Even Less / Remin: fit_placement_space (baseline_space default)
     for meth in ("even_less", "remin"):
         if meth in methods:
             true_pts, point_clouds = baseline_space(base_dir, grid, db, dist, meth, query)

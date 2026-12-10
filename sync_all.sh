@@ -8,13 +8,15 @@
 # 50x50_run*: only results_*.json. Nothing in plotting/ reads the per-run reconstructions; the merge that
 # combines them (merge_runs.py) runs on hopper and writes 50x50/, which is synced in full.
 # Never deletes local files. Extra args go to rsync, e.g. `bash sync_all.sh --dry-run`.
+# --update: a local file whose mtime is newer than hopper's copy is never overwritten (so local edits
+# survive), but a file re-written on hopper after your local edit still replaces it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 MAX_SIZE="${MAX_SIZE:-5G}"
 size_opt=(); [[ "$MAX_SIZE" != 0 ]] && size_opt=(--max-size="$MAX_SIZE")
 
-rsync -av --prune-empty-dirs "${size_opt[@]}" "$@" \
+rsync -av --update --prune-empty-dirs "${size_opt[@]}" "$@" \
   --include='/50x50/' --include='/50x50_run*/' --include='/16x16x14/' --include='/6x6*/' \
   --exclude='/*' \
   --exclude='*archive*/' \

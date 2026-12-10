@@ -25,3 +25,22 @@ echo "binary: $BIN"
 echo "args:   $LAMA_ARGS"
 # shellcheck disable=SC2086
 singularity exec --cleanenv --bind /scratch/dblackle "$CONTAINER" "$BIN" $LAMA_ARGS
+rc=$?
+echo "lama exit code: $rc"
+
+# 2D runs resubmit themselves (run_me.sh sets LAMA_RESUBMIT=name:dist:prob:noise for them): run_me.sh for
+# ONLY this config, ignoring this still-running job, resubmits the run if it wrote no consistent result
+# (exit 3, capped by MAX_INCONSISTENT_ATTEMPTS, or any other failure, capped by MAX_ATTEMPTS) and merges the config once every run is done.
+if [ -n "${LAMA_RESUBMIT:-}" ]; then
+    IFS=: read -r rname rdist rprob rnoise <<< "$LAMA_RESUBMIT"
+    echo "== self-resubmit check: run_me.sh for $rname $rdist p$rprob noise $rnoise"
+    if [ "$rnoise" = 0 ]; then
+        sel=(NOISE= PROBS="$rprob")
+    else
+        sel=(NOISE=only NOISES="$rnoise" NOISE_PROBS="$rprob")
+    fi
+    env -u REBUILD -u DRY_RUN -u HIGHDIM "${sel[@]}" DISTS="$rdist" NO_PULL=1 RUN_ME_SELF_JOB="$SLURM_JOB_ID" RUN_ME_SELF_RC="$rc" \
+        bash run_me.sh "$rname" || echo "run_me.sh failed (exit $?): rerun bash run_me.sh by hand"
+fi
+# keep the binary's exit code, so slurm/sacct (and run_me.sh's attempt history) see FAILED for exit 3
+exit $rc

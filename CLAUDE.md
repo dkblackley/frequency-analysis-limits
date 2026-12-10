@@ -232,8 +232,15 @@ whatever failed; it never deletes results. Since 2026-12-09 every 2D sampled con
 (250 outputs each, --require-consistent; RUNS=1 = single run into 50x50/) merged by merge_runs.py once no run
 is queued and every run has a result or gave up; noise and high-dim configs are ONE run aiming at 1000. A run
 with a (consistent) pair-LNS result is DONE whatever its count; no result / inconsistent is resubmitted, at
-most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per run (counted from logs/run_me/since; delete_results.sh
-resets the count, `-n all -d all -p all` wipes every 2D sampled result). Partitions: normal (7 days, 180 GB+ nodes),
+most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per run for OOM / TIMEOUT / crashes, and separately (2D only, since
+2026-12-10) MAX_INCONSISTENT_ATTEMPTS = 20 jobs that exited 3 (no consistent DB; sacct ExitCode, tsv column
+exit_code; a self-resubmitting job passes its own code as RUN_ME_SELF_RC) (counted from logs/run_me/since; delete_results.sh
+resets the count, `-n all -d all -p all` wipes every 2D sampled result). Since 2026-12-10 2D jobs resubmit
+THEMSELVES: run_me.sh passes LAMA_RESUBMIT=name:dist:prob:noise, and when the binary exits (3 = no consistent
+DB, or anything else) run_lama_one.slurm runs `NO_PULL=1 bash run_me.sh <name>` narrowed to that config with
+RUN_ME_SELF_JOB=<its job id> (excluded from the queued list), so the run is resubmitted (same sizing, same
+caps) or the config merged, without logging in. OOM/TIMEOUT kills can't do this (rerun by hand);
+SELF_RESUBMIT=0 turns it off; high-dim jobs never do it. Partitions: normal (7 days, 180 GB+ nodes),
 bigmem (12 x 1 TB, 8 x 2 TB, 2 x 4 TB; MaxMemPerNode unlimited, no QOS memory cap; <= 1900G fits any >= 2 TB node).
 5D/6D status (2026-12-07): 6D never wrote a result (30%: t = 1 start failed 8 x 3.2 h at 250 GB; 1%: start failed
 twice, OOM at 400 GB; 0.1%: OOM at 400 GB before the start); 5D 1%/2% inconsistent after ~58 h LNS, outputs at

@@ -45,7 +45,8 @@
 # databases/<grid>_run<k>/ (input symlinked from <grid>/), each aiming at OUTPUTS/RUNS (250) databases and
 # run with --require-consistent: a run that finds no fully consistent database writes NOTHING (it reruns the
 # pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted, at most
-# MAX_ATTEMPTS (4) jobs per run = the first + 3 retries (slurm history since logs/run_me/since;
+# MAX_INCONSISTENT_ATTEMPTS (20) such exit-3 jobs per run; every other failure (OOM, TIMEOUT, crash) counts
+# toward MAX_ATTEMPTS (4) = the first + 3 retries (slurm history since logs/run_me/since;
 # delete_results.sh resets the count). A run with a result is done. Once no run of a config is queued and
 # every run is done or gave up (at least one done), merge_runs.py combines them round-robin (deduplicated,
 # cut at OUTPUTS) into databases/<grid>/<name>/limits/, the place the plots read (it re-merges only when a
@@ -59,6 +60,12 @@
 # is NOT done: the config (or that 2D run) is resubmitted and, once the job is submitted, its results /
 # reconstruction JSON are DELETED (no archive copy), so the new run's result replaces it (the Rust
 # keep-better finds nothing to compare with). Bounded by MAX_ATTEMPTS like any other rerun.
+# 2D jobs resubmit themselves (since 2026-12-10): when the binary ends (exit 3 = no consistent database, or
+# any other exit), run_lama_one.slurm runs NO_PULL=1 bash run_me.sh for ONLY that config (LAMA_RESUBMIT =
+# name:dist:prob:noise), ignoring its own still-running job, so a failed run is resubmitted (same sizing
+# and MAX_ATTEMPTS as a manual rerun) and the last run to finish merges the config, without logging in.
+# Jobs killed by slurm (OOM, TIMEOUT) cannot do this: rerun run_me.sh for those. SELF_RESUBMIT=0 turns it off.
+# High-dim jobs never resubmit themselves.
 # Everything it prints is also saved in logs/run_me/<timestamp>.log.
 
 set -uo pipefail
@@ -89,7 +96,11 @@ RUNS="${RUNS:-4}"            # independent runs per 2D sampled config (merged); 
 NORMAL_MAX_GB=170      # normal nodes have 180 GB; above this go to bigmem
 BIGMEM_MAX_GB=1000
 MAX_TIME_H=160         # partitions allow 7 days
-MAX_ATTEMPTS="${MAX_ATTEMPTS:-4}"   # jobs per config: the first + 3 retries while there is no consistent result
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-4}"   # jobs per config: the first + 3 retries (OOM, TIMEOUT, crash, inconsistent high-dim)
+# 2D only: jobs that ended with exit 3 (--require-consistent found no consistent database) have their own,
+# larger cap, since those jobs resubmit themselves and a new query sample often converges; they do not count
+# toward MAX_ATTEMPTS, every other ending of a 2D job does
+MAX_INCONSISTENT_ATTEMPTS="${MAX_INCONSISTENT_ATTEMPTS:-20}"
 SETUP_MARGIN_FRAC=0.15 # the LNS gets (1 - this) of the time limit, minus 15 min, so jobs write results in time
 
 DB_ROOT="databases"
@@ -256,38 +267,45 @@ refresh_usage() {
     local tmp; tmp=$(mktemp)
     # job lines and their .batch step (which carries MaxRSS)
     sacct -u "$USER" -S "$since" -n -P \
-        --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit 2>/dev/null > "$tmp"
+        --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit,ExitCode 2>/dev/null > "$tmp"
     {
-        printf "job_name\tjob_id\tstate\telapsed_h\tlimit_h\tpeak_gb\treq_gb\tcpus\tsubmitted\tprogress\n"
+        printf "job_name\tjob_id\tstate\telapsed_h\tlimit_h\tpeak_gb\treq_gb\tcpus\tsubmitted\tprogress\texit_code\n"
         awk -F'|' '
             $1 ~ /\.batch$/ { id = $1; sub(/\.batch$/, "", id); rss[id] = $7; next }
             $1 ~ /\./ { next }
             $2 ~ /^LAMa_/ { order[++n] = $1; line[$1] = $0 }
             END { for (i = 1; i <= n; i++) { id = order[i]; print line[id] "|" rss[id] } }' "$tmp" |
-        while IFS='|' read -r id name state elapsed limit reqmem _ cpus submit rss; do
+        while IFS='|' read -r id name state elapsed limit reqmem _ cpus submit exitc rss; do
             state=${state%% *}
             if [[ "$state" == RUNNING ]]; then
                 rss=$(sstat -n -P -j "${id}.batch" --format=MaxRSS 2>/dev/null | head -1)
                 prog=$(progress_of "$LOGDIR/${name}_${id}.err")
             elif [[ "$state" == PENDING ]]; then prog="queued"
             else prog=$(progress_of "$LOGDIR/${name}_${id}.err"); fi
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$id" "$state" "$(to_hours "$elapsed")" \
-                "$(to_hours "$limit")" "$(to_gb "$rss")" "$(to_gb "$reqmem")" "$cpus" "$submit" "$prog"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$id" "$state" "$(to_hours "$elapsed")" \
+                "$(to_hours "$limit")" "$(to_gb "$rss")" "$(to_gb "$reqmem")" "$cpus" "$submit" "$prog" "${exitc%%:*}"
         done
     } > "$TSV"
     rm -f "$tmp"
 }
 
-# history of one job name from the tsv: attempts, last state, last req mem/time, max peak
+# history of one job name from the tsv: attempts, last state, last req mem/time, max peak, completed peak,
+# then attempts that ended with exit code 3 (no consistent database), all other attempts, and the largest
+# memory request that ran out of memory.
+# The job that runs this from inside itself (RUN_ME_SELF_JOB, still RUNNING in sacct) counts with the exit
+# code it passed in RUN_ME_SELF_RC.
 # Jobs submitted before a reset in logs/run_me/resets.tsv (written by delete_results.sh: "<job name>\t<time>",
 # also covering its _run<k> jobs) are ignored, so a deleted config starts with a clean history.
 RESETS="logs/run_me/resets.tsv"
 history_of() {
     [[ -f "$RESETS" ]] || : > "$RESETS"
-    awk -F'\t' -v n="$1" 'FILENAME == ARGV[1] { if (($1 == n || index(n, $1 "_run") == 1) && $2 > cut) cut = $2; next }
+    awk -F'\t' -v n="$1" -v self="${RUN_ME_SELF_JOB:-}" -v selfrc="${RUN_ME_SELF_RC:-}" 'FILENAME == ARGV[1] { if (($1 == n || index(n, $1 "_run") == 1) && $2 > cut) cut = $2; next }
         FNR > 1 && $1 == n && $9 >= cut {
-            a++; st = $3; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if (st == "COMPLETED" && $6 + 0 > okpk) okpk = $6 + 0 }
-        END { printf "%d %s %s %s %s %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0 }' "$RESETS" "$TSV"
+            rc = ($2 == self && self != "") ? selfrc : $11
+            if (rc == "3") inc++; else oth++
+            a++; st = $3; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if ((st == "COMPLETED" || rc == "3") && $6 + 0 > okpk) okpk = $6 + 0
+            if (st == "OUT_OF_MEMORY" && $7 + 0 > oomreq) oomreq = $7 + 0 }
+        END { printf "%d %s %s %s %s %s %d %d %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0, inc + 0, oth + 0, oomreq + 0 }' "$RESETS" "$TSV"
 }
 
 # ---------------------------------------------------------------- main
@@ -318,7 +336,10 @@ main() {
     chmod u+x ./*.sh ./*.slurm 2>/dev/null || true
 
     # queued/running LAMa jobs, by name
-    local queued; queued=$(squeue -u "$USER" -h -o "%j" 2>/dev/null | grep '^LAMa_' | sort -u)
+    # (RUN_ME_SELF_JOB: run from inside a finishing 2D job, see run_lama_one.slurm; that job is still in
+    # squeue while it runs this, so it must not count as queued or its own run is never resubmitted)
+    local queued; queued=$(squeue -u "$USER" -h -o "%i %j" 2>/dev/null |
+        awk -v self="${RUN_ME_SELF_JOB:-}" '$1 != self && $2 ~ /^LAMa_/ { print $2 }' | sort -u)
 
     # 3. binary
     local dep=""
@@ -387,12 +408,14 @@ main() {
         [[ $mode == status ]] && { status_lines+=("TODO     $key  $(history_of "$jn" | awk '{ print ($1 ? $1 " attempt(s), last " $2 : "never run") }')"); continue; }
 
         # size from this config's history
-        local attempts last req lim peak okpeak
-        read -r attempts last req lim peak okpeak <<< "$(history_of "$jn")"
-        if (( attempts >= MAX_ATTEMPTS )); then
+        local attempts last req lim peak okpeak n_inc n_oth oomreq
+        read -r attempts last req lim peak okpeak n_inc n_oth oomreq <<< "$(history_of "$jn")"
+        # 2D: exit-3 (inconsistent) jobs have their own cap; high-dim: every attempt counts toward MAX_ATTEMPTS
+        [[ "$dim" != 2 ]] && { n_oth=$attempts; n_inc=0; }
+        if (( n_oth >= MAX_ATTEMPTS || n_inc >= MAX_INCONSISTENT_ATTEMPTS )); then
             n_giveup=$((n_giveup + 1))
             [[ -n "$bkey" ]] && run_gaveup[$bkey]=$(( run_gaveup[$bkey] + 1 ))
-            status_lines+=("GAVE UP  $key  $attempts attempts, last $last: see $LOGDIR/${jn}_*.err (MAX_ATTEMPTS=$MAX_ATTEMPTS)")
+            status_lines+=("GAVE UP  $key  $attempts attempts ($n_inc no consistent DB, $n_oth other), last $last: see $LOGDIR/${jn}_*.err (MAX_ATTEMPTS=$MAX_ATTEMPTS, MAX_INCONSISTENT_ATTEMPTS=$MAX_INCONSISTENT_ATTEMPTS)")
             continue
         fi
         # hit its LNS deadline before OUTPUTS consistent databases: rerun with the default time (no doubling)
@@ -400,10 +423,14 @@ main() {
             OUT_OF_MEMORY) mem=$(awk -v r="$req" -v p="$peak" -v m="$mem" 'BEGIN { x = 2 * r; if (1.5 * p > x) x = 1.5 * p; if (m > x) x = m; printf "%d", x + 0.5 }') ;;
             TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%d", x + 0.5 }') ;;
         esac
-        # a config that completed before (e.g. an older code version): its real peak + 50%, at least 8 GB
+        # a config that completed before (e.g. an older code version), or ran to the end without a consistent
+        # DB (exit 3, FAILED): its real peak + 50%, at least 8 GB (else a run that OOMed once, then exited 3,
+        # would go back to the default memory and OOM again)
         if [[ "$last" != OUT_OF_MEMORY ]] && awk -v p="$okpeak" 'BEGIN { exit !(p > 0) }'; then
             mem=$(awk -v p="$okpeak" 'BEGIN { x = 1.5 * p; if (x < 8) x = 8; printf "%d", x + 0.5 }')
         fi
+        # never below 1.5x a request that already ran out of memory
+        mem=$(awk -v m="$mem" -v o="$oomreq" 'BEGIN { x = 1.5 * o; if (m > x) x = m; printf "%d", x + 0.5 }')
         (( time > MAX_TIME_H )) && time=$MAX_TIME_H
         local part=normal
         (( mem > NORMAL_MAX_GB )) && part=bigmem
@@ -440,11 +467,16 @@ main() {
             [[ -n "$bkey" ]] && run_busy[$bkey]=1
             continue
         fi
+        # 2D runs (--require-consistent) resubmit themselves: when the job ends, run_lama_one.slurm runs
+        # this script for just this config, which resubmits the run (exit 3 = no consistent DB, or any other
+        # failure; MAX_ATTEMPTS still caps it) or merges once every run is done. SELF_RESUBMIT=0: off
+        local resub=""
+        [[ "$dim" == 2 && "${SELF_RESUBMIT:-1}" != 0 ]] && resub=",LAMA_RESUBMIT=$name:$dist:$prob:$noise"
         local jid
         jid=$(sbatch --parsable $dep --job-name="$jn" --partition="$part" --cpus-per-task="$cpus" --mem="${mem}G" \
             --time="$(awk -v t="$time" 'BEGIN { printf "%d-%02d:00:00", int(t / 24), t % 24 }')" \
             --output="$LOGDIR/%x_%j.out" --error="$LOGDIR/%x_%j.err" \
-            --export=ALL,LAMA_ARGS="$args" run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
+            --export=ALL,LAMA_ARGS="$args"$resub run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
         n_sub=$((n_sub + 1))
         [[ -n "$bkey" ]] && run_busy[$bkey]=1
         # inconsistent result: delete it now (only once the job is submitted), so the new run overwrites it

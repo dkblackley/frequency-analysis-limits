@@ -38,7 +38,7 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (10 GB, 1-3 h by dataset size, see time_2d) so they start quickly.
+#      First attempts ask small (10 GB, 4 h, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
 # 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
@@ -189,7 +189,11 @@ configs() {
 # 1 h -> 0.6 h. first_consistent_secs in results (since Nov 20) gives the real time to consistency.
 time_2d() {
     local n=$1 h
-    case "$n" in spitz) h=1 ;; drink) h=2 ;; *) h=3 ;; esac
+    # 4 h for every dataset since 2026-12-10 (was spitz 1 h, drink 2 h, others 3 h): on Dec 9-10 every
+    # successful highway run, and the slowest cali/shopparis/busstop ones, first reached consistency at
+    # 2.1-2.3 h, right against the 2.3 h LNS deadline of a 3 h job (63 of 72 highway jobs exited 3).
+    # 4 h -> LNS 3.15 h. TIME_2D_H overrides it.
+    h=${TIME_2D_H:-4}
     echo "$h"
 }
 

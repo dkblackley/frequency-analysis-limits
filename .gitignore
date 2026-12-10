@@ -33,3 +33,6 @@ __pycache__/
 /logs/
 LAMA_*.out
 LAMA_*.err
+
+# PDFs (rendered figures, papers)
+*.pdf

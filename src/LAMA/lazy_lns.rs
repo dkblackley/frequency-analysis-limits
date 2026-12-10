@@ -27,7 +27,9 @@ use pumpkin_solver::conflict_resolvers::resolvers::ResolutionResolver;
 use pumpkin_solver::core::predicate;
 use pumpkin_solver::core::predicates::Predicate;
 use pumpkin_solver::core::results::{ProblemSolution, SatisfactionResultUnderAssumptions};
-use pumpkin_solver::core::termination::TimeBudget;
+use pumpkin_solver::core::options::SolverOptions;
+use pumpkin_solver::core::termination::{TerminationCondition, TimeBudget};
+use rand_pumpkin::SeedableRng as _;
 use pumpkin_solver::core::variables::{DomainId, TransformableVariable};
 use pumpkin_solver::{all_different, equals, Solver as PumpkinSolver};
 use rand::seq::SliceRandom;
@@ -35,7 +37,7 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -58,6 +60,11 @@ pub struct LnsConfig {
     pub near_pairs: i64,
     /// Time Pumpkin gets for the t = 1 start (all-different over the t = 1 tables) before a pipeline restart
     pub start_secs: f64,
+    /// All-different-only start solves run in parallel, each its own Pumpkin model and seed (0 = as many
+    /// as fit in memory, see `feasible_start`)
+    pub start_solves: usize,
+    /// Memory limit (GB) for start_solves = 0; 0 = the job's cgroup limit
+    pub start_mem_gb: f64,
     /// Symmetries of the grid as value permutations (`perm[v]` = image of plaintext value v), identity left
     /// out. After the search the output is moved to whichever orientation scores best under the search's
     /// own objective (see `pick_symmetry`). Empty = off.
@@ -82,6 +89,8 @@ impl Default for LnsConfig {
             stall_steps: 5000,
             near_pairs: 20,
             start_secs: 60.0,
+            start_solves: 0,
+            start_mem_gb: 0.0,
             value_symmetries: Vec::new(),
             value_coords: Vec::new(),
             symmetry_secs: 600.0,
@@ -337,7 +346,7 @@ impl<'a> PairLns<'a> {
                 let rest = (cfg.start_secs - first_secs).max(60.0);
                 info!("t = 1 start: nothing with the error objective in {first_secs} s; trying all-different only for {rest} s");
                 let t = Instant::now();
-                let found = self.feasible_start(Duration::from_secs_f64(rest));
+                let found = self.feasible_start(Duration::from_secs_f64(rest), cfg.start_solves, cfg.start_mem_gb);
                 match &found {
                     Some(_) => info!("t = 1 start: all-different-only solve found a start in {:.1}s", t.elapsed().as_secs_f64()),
                     None => warn!("t = 1 start: all-different-only solve found nothing in {:.1}s", t.elapsed().as_secs_f64()),
@@ -959,28 +968,140 @@ impl<'a> PairLns<'a> {
 
     /// Pumpkin solve of the t = 1 tables + all-different only (no objective): any database where every
     /// record takes one of its t = 1 values. Fallback start when the objective solve finds nothing.
-    fn feasible_start(&self, time_limit: Duration) -> Option<Vec<(usize, i64)>> {
-        let mut solver = PumpkinSolver::default();
-        let mut vars = Vec::with_capacity(self.n);
-        for v in 0..self.n {
-            if self.candidates[v].is_empty() {
-                return None;
-            }
-            vars.push(solver.new_sparse_integer(self.candidates[v].iter().map(|&x| x as i32).collect::<Vec<_>>()));
+    ///
+    /// Pumpkin is single-threaded, so this runs a portfolio: `solves` independent Pumpkin models (each its
+    /// own seed, which drives the default brancher's random fallback choices), and the first start found
+    /// stops the others. Solve 0 has Pumpkin's default seed (42), i.e. it is the old single solve. Each
+    /// model costs memory, so with `solves` = 0 the count is sized from the memory: solve 0 builds its model
+    /// alone, the growth of the process RSS is the size of one model, and
+    /// count = min(threads, (limit x 0.85 - RSS) / (1.5 x model)). A watchdog stops the newest running
+    /// solve whenever RSS passes 92% of the limit (learned clauses grow during the search).
+    fn feasible_start(&self, time_limit: Duration, solves: usize, mem_gb: f64) -> Option<Vec<(usize, i64)>> {
+        if self.candidates.iter().any(|c| c.is_empty()) {
+            return None;
         }
-        let tag = solver.new_constraint_tag();
-        solver.add_constraint(all_different(vars.clone(), tag)).post().ok()?;
-        let mut brancher = solver.default_brancher();
-        let mut resolver = ResolutionResolver::default();
-        let mut termination = TimeBudget::starting_now(time_limit);
-        let result = match solver.satisfy_under_assumptions(&mut brancher, &mut termination, &mut resolver, &[]) {
-            SatisfactionResultUnderAssumptions::Satisfiable(found) => {
-                let s = found.solution();
-                Some((0..self.n).map(|v| (v, s.get_integer_value(vars[v]) as i64)).collect())
+        let threads = rayon::current_num_threads().max(1);
+        let limit = if mem_gb > 0.0 { Some((mem_gb * 1e9) as u64) } else { memory_limit_bytes() };
+        let found: Mutex<Option<Vec<(usize, i64)>>> = Mutex::new(None);
+        let stop_all = AtomicBool::new(false);
+        let stops: Vec<AtomicBool> = (0..threads.max(solves)).map(|_| AtomicBool::new(false)).collect();
+        let (built_tx, built_rx) = std::sync::mpsc::channel::<u64>();
+        let started = Instant::now();
+
+        std::thread::scope(|scope| {
+            let worker = |k: usize, built: Option<std::sync::mpsc::Sender<u64>>| {
+                let found = &found;
+                let stop_all = &stop_all;
+                let stop_me = &stops[k];
+                move || {
+                    let rss_before = rss_bytes();
+                    let mut options = SolverOptions::default();
+                    options.random_generator = rand_pumpkin::rngs::SmallRng::seed_from_u64(42 + k as u64);
+                    let mut solver = PumpkinSolver::with_options(options);
+                    let vars: Vec<DomainId> = (0..self.n)
+                        .map(|v| solver.new_sparse_integer(self.candidates[v].iter().map(|&x| x as i32).collect::<Vec<_>>()))
+                        .collect();
+                    let tag = solver.new_constraint_tag();
+                    let posted = solver.add_constraint(all_different(vars.clone(), tag)).post().is_ok();
+                    if let Some(tx) = built {
+                        let _ = tx.send(rss_bytes().saturating_sub(rss_before));
+                    }
+                    if !posted {
+                        return;
+                    }
+                    let mut brancher = solver.default_brancher();
+                    let mut resolver = ResolutionResolver::default();
+                    let mut termination = StopOrTime {
+                        budget: TimeBudget::starting_now(time_limit.saturating_sub(started.elapsed())),
+                        stop_all,
+                        stop_me,
+                    };
+                    let result = match solver.satisfy_under_assumptions(&mut brancher, &mut termination, &mut resolver, &[]) {
+                        SatisfactionResultUnderAssumptions::Satisfiable(sol) => {
+                            let s = sol.solution();
+                            Some((0..self.n).map(|v| (v, s.get_integer_value(vars[v]) as i64)).collect::<Vec<(usize, i64)>>())
+                        }
+                        _ => None,
+                    };
+                    if let Some(values) = result {
+                        let mut f = found.lock().unwrap();
+                        if f.is_none() {
+                            info!("t = 1 start: parallel start solve {k} found a start");
+                            *f = Some(values);
+                        }
+                        stop_all.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+
+            // solve 0 builds its model alone, so the RSS growth is the size of one model
+            let rss0 = rss_bytes();
+            scope.spawn(worker(0, Some(built_tx)));
+            let model = built_rx.recv().unwrap_or(0);
+            let rss_now = rss_bytes();
+            let count = if solves > 0 {
+                solves
+            } else {
+                match limit {
+                    Some(l) if model > 0 => {
+                        let free = (l as f64 * 0.85 - rss_now as f64).max(0.0);
+                        (1 + (free / (1.5 * model as f64)) as usize).min(threads)
+                    }
+                    _ => 1,
+                }
+            };
+            let gb = |b: u64| b as f64 / 1e9;
+            info!(
+                "t = 1 start: {count} parallel all-different-only Pumpkin solves (one model = {:.1} GB, RSS {:.1} GB before the \
+                 model, {:.1} GB after, memory limit {}, {threads} threads, --start-solves {solves})",
+                gb(model),
+                gb(rss0),
+                gb(rss_now),
+                limit.map_or("unknown".to_string(), |l| format!("{:.1} GB", gb(l)))
+            );
+            for k in 1..count.min(stops.len()) {
+                if stop_all.load(Ordering::SeqCst) {
+                    break;
+                }
+                scope.spawn(worker(k, None));
             }
-            _ => None,
-        };
-        result
+            let count = count.min(stops.len());
+
+            // watchdog: stop the newest running solve while RSS is above 92% of the limit
+            if let Some(l) = limit {
+                let (stop_all, stops) = (&stop_all, &stops);
+                scope.spawn(move || {
+                    let mut next_victim = count;
+                    let mut ticks = 0u64;
+                    while !stop_all.load(Ordering::SeqCst) && started.elapsed() < time_limit {
+                        // wake every second so the start is not held up once a solve found one; RSS every 10 s
+                        std::thread::sleep(Duration::from_secs(1));
+                        ticks += 1;
+                        if ticks % 10 != 0 {
+                            continue;
+                        }
+                        let rss = rss_bytes();
+                        if rss as f64 > 0.92 * l as f64 && next_victim > 1 {
+                            next_victim -= 1;
+                            stops[next_victim].store(true, Ordering::SeqCst);
+                            warn!(
+                                "t = 1 start: RSS {:.1} GB > 92% of {:.1} GB: stopping parallel start solve {next_victim} ({next_victim} left)",
+                                gb(rss),
+                                gb(l)
+                            );
+                            ticks = 0; // let its memory go: next check in 30 s
+                            for _ in 0..20 {
+                                if stop_all.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_secs(1));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        found.into_inner().unwrap()
     }
 
     /// One LNS step in Pumpkin (same encoding as CpModel::solve_neighbourhood): re-assign the
@@ -1145,4 +1266,66 @@ impl<'a> PairLns<'a> {
             }
         }
     }
+}
+
+/// Stops a Pumpkin solve when its time is up, another solve found a start, or the memory watchdog says so
+struct StopOrTime<'a> {
+    budget: TimeBudget,
+    stop_all: &'a AtomicBool,
+    stop_me: &'a AtomicBool,
+}
+
+impl TerminationCondition for StopOrTime<'_> {
+    fn should_stop(&mut self) -> bool {
+        self.stop_all.load(Ordering::Relaxed) || self.stop_me.load(Ordering::Relaxed) || self.budget.should_stop()
+    }
+}
+
+/// Resident memory of this process (bytes), from /proc/self/status; 0 if unreadable
+fn rss_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|kb| kb.parse::<u64>().ok()))
+        })
+        .map_or(0, |kb| kb * 1024)
+}
+
+/// The memory this process may use: the tightest cgroup limit on its path (cgroup v2 memory.max or v1
+/// memory.limit_in_bytes, i.e. what slurm granted the job), else SLURM_MEM_PER_NODE (MB). None if unknown.
+fn memory_limit_bytes() -> Option<u64> {
+    let parse = |p: String| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    let mut best: Option<u64> = None;
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let parts: Vec<&str> = line.splitn(3, ':').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let (file, root) = if parts[1].is_empty() {
+                ("memory.max", "/sys/fs/cgroup".to_string())
+            } else if parts[1].split(',').any(|c| c == "memory") {
+                ("memory.limit_in_bytes", "/sys/fs/cgroup/memory".to_string())
+            } else {
+                continue;
+            };
+            // walk from the process's own cgroup up to the root (inside a container the path may be "/")
+            let mut path = std::path::PathBuf::from(parts[2]);
+            loop {
+                let dir = format!("{root}{}", path.to_string_lossy());
+                if let Some(v) = parse(format!("{}/{file}", dir.trim_end_matches('/'))) {
+                    // v1 reports "no limit" as a huge number
+                    if v < (1u64 << 60) {
+                        best = Some(best.map_or(v, |b| b.min(v)));
+                    }
+                }
+                if !path.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    best.or_else(|| std::env::var("SLURM_MEM_PER_NODE").ok().and_then(|m| m.parse::<u64>().ok()).map(|mb| mb * 1024 * 1024))
 }

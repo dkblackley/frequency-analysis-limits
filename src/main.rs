@@ -91,6 +91,18 @@ pub struct Args {
     #[arg(long, default_value = "60")]
     start_secs: f64,
 
+    /// Sampled setting: how many all-different-only t = 1 start solves run in parallel (Pumpkin is
+    /// single-threaded; each solve is its own Pumpkin model with its own seed, the first start found
+    /// wins). 0 = as many as fit: min(threads, (memory limit x 0.85 - memory in use) / (1.5 x the
+    /// measured size of one model)). A watchdog stops the newest solve when memory passes 92% of the limit
+    #[arg(long, default_value = "0")]
+    start_solves: usize,
+
+    /// Sampled setting: memory limit (GB) used to size --start-solves 0. 0 = read the job's cgroup limit
+    /// (what slurm granted); if that cannot be read, one solve only
+    #[arg(long, default_value = "0")]
+    start_mem_gb: f64,
+
     /// Perfect setting (--query-percent 1.0), t = 2: check pair constraints on demand with a Pumpkin
     /// propagator instead of building the pair tables. Same databases (test
     /// perfect_lazy_pairs_match_tables), far less memory; use it when the table path runs out of memory
@@ -165,6 +177,8 @@ fn main() {
                     near_pairs: args.lns_near_pairs,
                     pipeline_attempt: attempt,
                     start_secs: args.start_secs,
+                    start_solves: args.start_solves,
+                    start_mem_gb: args.start_mem_gb,
                     lazy_pairs: args.lazy_pairs,
                     symmetry_pick: !args.no_symmetry_pick,
                     symmetry_secs: args.symmetry_secs,

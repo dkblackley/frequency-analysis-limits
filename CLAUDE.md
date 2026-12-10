@@ -130,7 +130,15 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
       candidates, 916 spare cells, the true DB is a valid start). The all-different-only solve finds a
       highway start in ~4 s (local test Nov 19). The log line 't = 1 start diagnostics' (candidate counts,
       slack, whether a start provably exists, a greedy pass that is a DIAGNOSTIC only) says whether a
-      failed start was hard or impossible. run_me.sh passes START_SECS if set. The user wants every
+      failed start was hard or impossible. Since 2026-12-10 the all-different-only fallback is a PORTFOLIO
+      (`feasible_start`): N independent Pumpkin models with seeds 42, 43, ... (the seed drives the default
+      brancher's random fallback choices; solve 0 = the old single solve), first start found stops the rest.
+      Pumpkin is single-threaded, so before this a 48-64 CPU 6D job used ~1 core for days. `--start-solves`
+      (0 = auto): solve 0 builds its model alone, the RSS growth = one model, N = min(threads,
+      (limit x 0.85 - RSS) / (1.5 x model)); a watchdog stops the newest solve when RSS passes 92% of the
+      limit. Limit = `--start-mem-gb`, else the cgroup (not visible inside singularity on hopper), else
+      SLURM_MEM_PER_NODE (run_lama_one.slurm passes it into the container as SINGULARITYENV_); unknown -> 1.
+      Log line 't = 1 start: N parallel all-different-only Pumpkin solves (one model = X GB, ...)'. run_me.sh passes START_SECS if set. The user wants every
       solve to stay a Pumpkin CSP solve: do NOT add non-CSP shortcuts (e.g. a bipartite matching start).
     - phase 2: from a fully consistent database, `sample_neighbour` re-assigns a few random records to a
       DIFFERENT assignment keeping every touched pair within eps (values in shuffled order) and records

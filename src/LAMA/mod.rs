@@ -61,6 +61,10 @@ pub struct SampledSearch {
     pub pipeline_attempt: usize,
     /// Seconds Pumpkin gets to find the t = 1 start
     pub start_secs: f64,
+    /// Parallel all-different-only start solves (0 = as many as fit in memory, see lazy_lns)
+    pub start_solves: usize,
+    /// Memory limit (GB) for sizing start_solves = 0 (0 = the job's cgroup limit)
+    pub start_mem_gb: f64,
     /// Perfect setting (--query-percent 1.0), t = 2: check pairs on demand instead of building the
     /// pair tables (--lazy-pairs, lazy_pairs.rs). Same databases, far less memory. Default: tables.
     pub lazy_pairs: bool,
@@ -78,7 +82,7 @@ pub struct SampledSearch {
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false }
     }
 }
 
@@ -408,6 +412,8 @@ pub fn lama_attack(
             stall_steps: sampled_search.stall_steps,
             near_pairs: sampled_search.near_pairs,
             start_secs: sampled_search.start_secs,
+            start_solves: sampled_search.start_solves,
+            start_mem_gb: sampled_search.start_mem_gb,
             value_symmetries: if sampled_search.symmetry_pick {
                 grid_value_symmetries(&low_pair, &high_pair, largest_possible_val)
             } else {

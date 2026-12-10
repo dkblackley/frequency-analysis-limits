@@ -13,6 +13,9 @@ CONTAINER="/scratch/dblackle/rust_env.sif"
 export SINGULARITYENV_RUST_LOG="${LAMA_LOG_LEVEL:-info}"
 export SINGULARITYENV_RUST_BACKTRACE="1"
 export SINGULARITYENV_RAYON_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
+# the job's memory limit (MB): the binary sizes its parallel t = 1 start solves from it (--start-solves 0);
+# inside the container /sys/fs/cgroup is not visible and --cleanenv drops SLURM_*
+export SINGULARITYENV_SLURM_MEM_PER_NODE="${SLURM_MEM_PER_NODE:-}"
 
 # The snapshot bin/lama points at NOW (run_me.sh makes this job wait for a pending build)
 BIN=$(readlink -f bin/lama)

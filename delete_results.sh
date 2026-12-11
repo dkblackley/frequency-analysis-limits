@@ -12,7 +12,7 @@
 #   -d DIST   distribution(s): uniform gaussian beta; all = those three
 #   -p PROB   query fraction(s): 0.2 or 20% (same thing). A plain 1 means p1 (the perfect, noiseless run).
 #             all = every sampled fraction found (p < 1, any value, e.g. also 0.03); never p1, never noise
-#   -g GRID   grid (default 50x50)
+#   -g GRID   grid (default 50x50_pad10)
 #   -y        no confirmation prompt
 #   -N        dry run: only list what would be deleted
 #
@@ -30,7 +30,7 @@
 set -uo pipefail
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
-GRID=50x50; YES=""; DRY=""
+GRID=50x50_pad10; YES=""; DRY=""
 NAMES=(); DISTS=(); PROBS=()
 split() { tr ',' ' ' <<< "$1"; }
 while getopts "n:d:p:g:yNh" opt; do
@@ -66,7 +66,7 @@ for n in "${NAMES[@]}"; do
     for d in "${DISTS[@]}"; do
         if [[ -n $ALLP ]]; then
             # every p0.<digits> (sampled, p < 1), no noise; reset the default sweep + whatever is found
-            for q in 0.01 0.02 0.05 0.1 0.2 0.3; do jobs+=("LAMa_${n}_${d}_p${q}_${GRID}"); done
+            for q in 0.01 0.02 0.03 0.05 0.1 0.2 0.3; do jobs+=("LAMa_${n}_${d}_p${q}_${GRID}"); done
             for lim in databases/"$GRID"/"$n"/limits databases/"$GRID"_run*/"$n"/limits; do
                 [[ -d $lim ]] || continue
                 while IFS= read -r -d '' f; do

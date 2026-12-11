@@ -1,17 +1,17 @@
 #!/bin/bash
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
-#   bash run_me.sh                    # 50x50 sampled sweep: 6 datasets x 3 dists x 1,2,5,10,20,30% queries,
+#   bash run_me.sh                    # 50x50_pad10 (70x70, --padding 10) sampled sweep: 6 datasets x 3 dists x 1,2,3,5,10,20,30% queries,
 #                                     # RUNS = 4 runs per config (OUTPUTS/RUNS = 250 databases each) into
-#                                     # databases/50x50_run1..4/, merged (merge_runs.py) into databases/50x50/
-#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50/ (no merge)
+#                                     # databases/50x50_pad10_run1..4/, merged (merge_runs.py) into databases/50x50_pad10/
+#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50_pad10/ (no merge)
 #   bash delete_results.sh -n busstop -d gaussian -p 20%   # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
 #   PROBS="0.1 0.2" DISTS=uniform bash run_me.sh   # narrow the sweep
-#   NOISE=1 bash run_me.sh            # also the TV-noise sweep on GRID_2D (50x50): all queries, exact
+#   NOISE=1 bash run_me.sh            # also the TV-noise sweep on GRID_2D (50x50_pad10): all queries, exact
 #                                     # frequencies, true distribution NOISES (TV) away from --dist
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
 #   NOISES="0.005 0.01" NOISE=only bash run_me.sh  # other TV distances
@@ -21,7 +21,7 @@
 #
 # Noise configs use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
-# seconds at 50x50 (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
+# seconds (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
 # (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A noise config counts as done once
 # results_<name>_<dist>_p1_noise<tv>.json exists (it has no "lns" field, it is not a pair-LNS result).
 # Sampled noise configs (NOISE_PROBS < 1, e.g. 0.3) run the pair LNS (--query-percent <p> --dist-noise <tv>)
@@ -38,11 +38,12 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (10 GB, 4 h, see time_2d) so they start quickly.
+#      First attempts ask small (16 GB, 4 h, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
 # 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
-# databases/<grid>_run<k>/ (input symlinked from <grid>/), each aiming at OUTPUTS/RUNS (250) databases and
+# databases/<grid>_run<k>/ (input symlinked from <grid>/; the Rust binary auto-creates <grid>/<name>/<name>.json
+# from 50x50/ if missing), each aiming at OUTPUTS/RUNS (250) databases and
 # run with --require-consistent: a run that finds no fully consistent database writes NOTHING (it reruns the
 # pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted, at most
 # MAX_INCONSISTENT_ATTEMPTS (20) such exit-3 jobs per run; every other failure (OOM, TIMEOUT, crash) counts
@@ -71,11 +72,14 @@
 set -uo pipefail
 
 # ---------------------------------------------------------------- sweep definition
-GRID_2D="${GRID_2D:-50x50}"
+GRID_2D="${GRID_2D:-50x50_pad10}"
+if [[ -z "${PADDING_2D+x}" ]]; then
+    if [[ "$GRID_2D" =~ _pad([0-9]+)$ ]]; then PADDING_2D="${BASH_REMATCH[1]}"; else PADDING_2D=0; fi
+fi
 NAMES_2D=(drink spitz busstop cali highway shopparis)
 # (arrays get their own names: bash cannot export arrays, so reusing PROBS etc. lost them on the restart)
 read -r -a DISTS_ARR <<< "${DISTS:-uniform gaussian beta}"
-read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.05 0.1 0.2 0.3}"
+read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.03 0.05 0.1 0.2 0.3}"
 HIGHDIM_DIST="${HIGHDIM_DIST:-gaussian}"
 read -r -a HIGHDIM_PROBS_ARR <<< "${HIGHDIM_PROBS:-0.3}"
 NOISE="${NOISE:-}"           # 1: add the TV-noise sweep, only: nothing else
@@ -86,10 +90,10 @@ NOISE_CPUS="${NOISE_CPUS:-32}"
 read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-1}"   # 1: perfect (attacker knows the noise bound); <1: sampled, noise unknown
 
 # ---------------------------------------------------------------- resources
-# Measured: Spitz 50x50 peaks at 4.1 GB, nearly all of it the 50x50 query distribution (same for every
-# dataset); the old 240 GB was the t = 2 tables, gone now. Ask small so jobs start fast: an OOM doubles it.
+# Measured: Spitz 50x50_pad10 (70x70, 6.18M queries) peaks at 5.9 GB, nearly all of it the query
+# distribution (same for every dataset). Ask small (16 GB) so jobs start fast: an OOM doubles it.
 CPUS_2D="${CPUS_2D:-16}"
-MEM_2D_GB="${MEM_2D_GB:-10}"
+MEM_2D_GB="${MEM_2D_GB:-16}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
 RUNS="${RUNS:-4}"            # independent runs per 2D sampled config (merged); 1 = single run into <grid>/
 (( RUNS < 1 )) && RUNS=1
@@ -395,10 +399,10 @@ main() {
                 status_lines+=("RUN DONE $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob")")
                 continue
             fi
-            # the run dir reads the input from <grid>/<name>/<name>.json
+            # the run dir reads the input from <grid>/<name>/<name>.json (Rust auto-creates it if missing)
             if [[ -z "${DRY_RUN:-}" && ! -e "$DB_ROOT/$dir/$name/$name.json" ]]; then
                 mkdir -p "$DB_ROOT/$dir/$name"
-                ln -s "../../$base/$name/$name.json" "$DB_ROOT/$dir/$name/$name.json"
+                ln -sf "../../$base/$name/$name.json" "$DB_ROOT/$dir/$name/$name.json"
             fi
         elif [[ "$rstate" == done ]]; then
             n_done=$((n_done + 1))
@@ -430,9 +434,7 @@ main() {
             TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%d", x + 0.5 }') ;;
         esac
         # a config that completed before (e.g. an older code version), or ran to the end without a consistent
-        # DB (exit 3, FAILED): its real peak + 50%, at least 8 GB (else a run that OOMed once, then exited 3,
-        # would go back to the default memory and OOM again), never below the default request (an 8 GB floor
-        # put 2D jobs at 8 GB, under the 10 GB default, and highway then OOMed at 8 GB)
+        # DB (exit 3, FAILED): its real peak + 50%, never below the default request
         if [[ "$last" != OUT_OF_MEMORY ]] && awk -v p="$okpeak" 'BEGIN { exit !(p > 0) }'; then
             mem=$(awk -v p="$okpeak" -v m="$mem" 'BEGIN { x = 1.5 * p; if (x < m) x = m; printf "%d", x + 0.5 }')
         fi
@@ -445,7 +447,9 @@ main() {
         local lns_h; lns_h=$(awk -v t="$time" -v f="$SETUP_MARGIN_FRAC" 'BEGIN { x = t * (1 - f) - 0.25; if (x < 0.25) x = 0.25; printf "%.2f", x }')
         local outs=$OUTPUTS
         [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
-        local args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding 0 --query-percent $prob --lns-hours $lns_h --lns-outputs $outs"
+        local pad=0
+        [[ "$dim" == 2 ]] && pad=$PADDING_2D
+        local args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs"
         # 2D: never write an inconsistent output (rerun the pipeline / exit 3 instead); high-dim still writes
         [[ "$dim" == 2 ]] && args+=" --require-consistent"
         # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
@@ -455,7 +459,7 @@ main() {
             args+=" --dist-noise $noise"
         # perfect noise: all queries, exact frequencies, no LNS; enumeration has no deadline
         elif [[ "$noise" != 0 ]]; then
-            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding 0 --query-percent 1.0 --dist-noise $noise --lazy-pairs"
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent 1.0 --dist-noise $noise --lazy-pairs"
             lns_h="no deadline, exhaustive enumeration"
         fi
 

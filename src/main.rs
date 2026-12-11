@@ -127,6 +127,127 @@ pub struct Args {
     require_consistent: bool,
 }
 
+/// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
+fn split_run_suffix(name: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = name.rfind("_run") {
+        let digits = &name[idx + 4..];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return (&name[..idx], Some(&name[idx..]));
+        }
+    }
+    (name, None)
+}
+
+/// When `--padding > 0` for a 2D dataset, ensure `<base>_pad<P>/<name>/<name>.json` exists:
+/// if missing, load the unpadded dataset (e.g. `50x50/<name>/<name>.json`), shift every point by
+/// `(+P, +P)` so it sits centered inside the padded grid, and atomically write it to
+/// `<base>_pad<P>/<name>/<name>.json`. Subsequent runs load the existing padded file directly.
+/// Returns the effective `dir_path` to use (preserving any `_run<k>` suffix).
+fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
+    if padding <= 0 || name == "grid" || name == "nh" {
+        return dir_path.to_string();
+    }
+
+    use std::fs;
+    use std::path::Path;
+
+    let trimmed = dir_path.trim_end_matches('/');
+    let p = Path::new(trimmed);
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    let grid = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let (grid_no_run, run_suffix) = split_run_suffix(grid);
+    let pad_tag = format!("_pad{padding}");
+
+    let (effective_dir, base_padded_dir, unpadded_dir) = if let Some(unpadded_grid) =
+        grid_no_run.strip_suffix(&pad_tag)
+    {
+        (
+            p.to_path_buf(),
+            parent.join(grid_no_run),
+            parent.join(unpadded_grid),
+        )
+    } else {
+        let padded_grid = format!("{grid_no_run}{pad_tag}");
+        let base_padded = parent.join(&padded_grid);
+        let eff = match run_suffix {
+            Some(rs) => parent.join(format!("{padded_grid}{rs}")),
+            None => base_padded.clone(),
+        };
+        (eff, base_padded, parent.join(grid_no_run))
+    };
+
+    let padded_file = base_padded_dir.join(name).join(format!("{name}.json"));
+    if padded_file.exists() {
+        debug!("Using existing padded dataset {}", padded_file.display());
+    } else {
+        let primary_src = unpadded_dir.join(name).join(format!("{name}.json"));
+        let fallback_src = parent.join("50x50").join(name).join(format!("{name}.json"));
+        let src_file = if primary_src.exists() {
+            primary_src
+        } else if fallback_src.exists() {
+            fallback_src
+        } else {
+            panic!(
+                "Padded dataset {} does not exist and no unpadded source found at {} or {}",
+                padded_file.display(),
+                primary_src.display(),
+                fallback_src.display()
+            );
+        };
+
+        let raw = fs::read_to_string(&src_file).unwrap_or_else(|e| {
+            panic!(
+                "Failed to read unpadded dataset {}: {e}",
+                src_file.display()
+            )
+        });
+        let coords: Vec<[u64; 2]> = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            panic!(
+                "Failed to parse unpadded dataset {}: {e}",
+                src_file.display()
+            )
+        });
+        let pad_u = padding as u64;
+        let shifted: Vec<[u64; 2]> = coords
+            .into_iter()
+            .map(|[x, y]| [x + pad_u, y + pad_u])
+            .collect();
+
+        if let Some(dir) = padded_file.parent() {
+            fs::create_dir_all(dir).expect("Failed to create padded dataset directory");
+        }
+        let tmp_file = padded_file.with_extension(format!("json.tmp.{}", std::process::id()));
+        let f = fs::File::create(&tmp_file).expect("Failed to create temp padded dataset file");
+        serde_json::to_writer_pretty(f, &shifted).expect("Failed to write padded dataset JSON");
+        fs::rename(&tmp_file, &padded_file).expect("Failed to finalize padded dataset JSON");
+        info!(
+            "Created padded dataset {} from {} (+{} on each axis, {} points)",
+            padded_file.display(),
+            src_file.display(),
+            padding,
+            shifted.len()
+        );
+    }
+
+    if effective_dir != base_padded_dir {
+        let eff_file = effective_dir.join(name).join(format!("{name}.json"));
+        if !eff_file.exists() && eff_file.symlink_metadata().is_err() {
+            if let Some(dir) = eff_file.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Some(base_grid) = base_padded_dir.file_name().and_then(|s| s.to_str()) {
+                let rel_target = format!("../../{base_grid}/{name}/{name}.json");
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(&rel_target, &eff_file);
+                #[cfg(not(unix))]
+                let _ = fs::copy(&padded_file, &eff_file);
+            }
+        }
+    }
+
+    effective_dir.to_string_lossy().into_owned()
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -142,6 +263,8 @@ fn main() {
         "Rayon is operating with {} threads.",
         rayon::current_num_threads()
     );
+
+    let effective_dir_path = ensure_padded_dataset(&args.dir_path, &args.name, args.padding);
 
     if !args.skip_lama {
         let job_start = std::time::Instant::now();
@@ -160,7 +283,7 @@ fn main() {
             };
             let outcome = lama_attack(
                 &args.name,
-                &args.dir_path,
+                &effective_dir_path,
                 &args.dist,
                 &args.t,
                 &args.dim,
@@ -205,7 +328,7 @@ fn main() {
 
     // Do post-processing - export to GeoJSON and align
     if args.post {
-        let dir = &args.dir_path;
+        let dir = &effective_dir_path;
         let remin_path = format!("{dir}/{0}/remin", args.name,);
         let less_path = format!("{dir}/{0}/even_less", args.name,);
         let unique_name = format!(
@@ -218,10 +341,62 @@ fn main() {
             &remin_path,
             &less_path,
             &unique_name,
-            &args.dir_path,
+            &effective_dir_path,
             &args.name,
         );
     }
 
     info!("Moriturus te saluto");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frequency_analysis_limits::dataloader::two_d::TwoDMap;
+    use frequency_analysis_limits::dataloader::Searchable;
+
+    #[test]
+    fn ensure_padded_dataset_creates_and_reloads_without_double_padding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("50x50").join("toy");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let raw_pts: Vec<[u64; 2]> = vec![[1, 1], [25, 30], [50, 50]];
+        std::fs::write(
+            src_dir.join("toy.json"),
+            serde_json::to_string(&raw_pts).unwrap(),
+        )
+        .unwrap();
+
+        // 1) Passing 50x50_pad10 when it doesn't exist yet -> creates 50x50_pad10/toy/toy.json
+        let pad_dir = tmp.path().join("50x50_pad10");
+        let eff = ensure_padded_dataset(pad_dir.to_str().unwrap(), "toy", 10);
+        assert_eq!(eff, pad_dir.to_str().unwrap());
+        let pad_file = pad_dir.join("toy").join("toy.json");
+        assert!(pad_file.exists());
+        let saved: Vec<[u64; 2]> =
+            serde_json::from_str(&std::fs::read_to_string(&pad_file).unwrap()).unwrap();
+        assert_eq!(saved, vec![[11, 11], [35, 40], [60, 60]]);
+
+        // 2) Loading that padded file with TwoDMap::new_unscaled(..., (10, 10), (10, 10))
+        // must produce a 70x70 grid [0..69]^2 (NO double padding!) with true points centered at [10..59]
+        let locs = TwoDMap::load_array_locations_from_file(pad_file.to_str().unwrap()).unwrap();
+        let map = TwoDMap::new_unscaled(locs, "toy", (10, 10), (10, 10)).unwrap();
+        assert_eq!(map.get_dom_pair(), (vec![0, 0], vec![69, 69]));
+        let decrypted: Vec<Vec<f64>> = map
+            .get_universe()
+            .iter()
+            .map(|v| map.decrypt_point_f64(v))
+            .collect();
+        assert_eq!(decrypted, vec![vec![0.0, 0.0], vec![24.0, 29.0], vec![49.0, 49.0]]);
+
+        // 3) Passing unpadded 50x50 with --padding 10 redirects to 50x50_pad10 and reuses existing file
+        let eff2 = ensure_padded_dataset(tmp.path().join("50x50").to_str().unwrap(), "toy", 10);
+        assert_eq!(eff2, pad_dir.to_str().unwrap());
+
+        // 4) Passing 50x50_pad10_run1 creates symlink and returns run1 dir
+        let run1 = tmp.path().join("50x50_pad10_run1");
+        let eff3 = ensure_padded_dataset(run1.to_str().unwrap(), "toy", 10);
+        assert_eq!(eff3, run1.to_str().unwrap());
+        assert!(run1.join("toy").join("toy.json").exists());
+    }
 }

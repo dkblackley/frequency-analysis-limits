@@ -69,10 +69,13 @@ LABELS = {
 METHOD_ORDER = ['limits', 'even_less', 'remin', 'reminp']
 
 
-def _write_box_json(base_dir, db, distributions, methods, query_percents):
+DEFAULT_GRID = "50x50_pad10"
+
+
+def _write_box_json(base_dir, db, distributions, methods, query_percents, grid=DEFAULT_GRID):
     """Worker for the box-plot loop: build one dataset's box data and write it; returns the JSON path."""
-    path = f"../figures/box/{db}_50x50_mse_distribution_boxplot.json"
-    data = build_box_data(base_dir, db, distributions, methods, query_percents)
+    path = f"../figures/box/{db}_{grid}_mse_distribution_boxplot.json"
+    data = build_box_data(base_dir, db, distributions, methods, query_percents, grid=grid)
     with open(path, "w") as f:
         json.dump(data, f)
     return path
@@ -118,8 +121,7 @@ if __name__ == "__main__":
     grid_meth = methods + ["reminp"]
     distributions = ["uniform", "gaussian", "beta"]
     grid_sizes = [(n, f"{n}x{n}") for n in range(20, 51, 10)]
-    # query_percents_50 = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
-    query_percents_50 = (1.0, 2.0, 5.0)
+    query_percents_50 = (1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0)
 
     # # ---------------------------------------------------------
     # # 1. Grid Size vs MSE Plots
@@ -133,43 +135,40 @@ if __name__ == "__main__":
     #     plot_grid_by_mse(grid_data, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS)
 
     # ---------------------------------------------------------
-    # 2. Query Percent vs MSE (Convex Hulls), 50x50 grid
-    # LAMa: databases/50x50/<db>/limits (merged runs); Even Less / Remin: databases/50x50/<db>/{even_less,remin}.
+    # 2. Query Percent vs MSE (Convex Hulls), 50x50_pad10 grid (70x70)
+    # LAMa: databases/50x50_pad10/<db>/limits (merged runs); Even Less / Remin: databases/50x50_pad10/<db>/{even_less,remin}.
     # (The paper's original figure used 15x15: grid="15x15", limits_grid="15x15_average",
-    #  query_percents=(10.0, 20.0, 30.0), ylim=(-2, 85), yticks=(0, 40, 80), metrics=("centroid", "diameter").)
+    #  query_percents=(10.0, 20.0, 30.0), ylim=(-2, 85), yticks=(0, 40, 80), metrics=("centroid", "diameter") at the time; diameter is no longer plotted.)
     # y-axis keys: N_YTICKS / Y_TICKS / Y_TICKS_BY_DATASET at the top of plot_convex_mse.py.
-    # Lines: centroid (solid), diameter midpoint (dashed), smallest-enclosing-ball centre (dotted).
+    # Lines: centroid (solid), smallest-enclosing-ball centre (dotted).
     # ---------------------------------------------------------
-    print("Loading nested data for Convex Hull metrics (50x50)...")
+    print(f"Loading nested data for Convex Hull metrics ({DEFAULT_GRID})...")
     convex_50 = load_convex_mse_data(BASE_DIR, datasets, methods, distributions,
-                                     grid="50x50", limits_grid="50x50", query_percents=query_percents_50)
-    print("Generating Convex Hull Query % vs MSE plots (50x50)...")
+                                     grid=DEFAULT_GRID, limits_grid=DEFAULT_GRID, query_percents=query_percents_50)
+    print(f"Generating Convex Hull Query % vs MSE plots ({DEFAULT_GRID})...")
     for db in datasets:
         plot_convex_mse(convex_50, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS,
-                        grid_tag="_50x50", xticks=query_percents_50, xscale="category")
+                        grid_tag=f"_{DEFAULT_GRID}", xticks=query_percents_50, xscale="category")
 
-    # BOX PLOTS (50x50): MSE of every database in each method's reconstruction space.
+    # BOX PLOTS (50x50_pad10): MSE of every database in each method's reconstruction space.
     # LAMa = its output DBs as saved (orientation picked by Rust from leakage; data_loader ORIENTATION note);
     # Even Less / Remin = fit_placement_space (1000 placements, scale = largest that fits, no truth). JSON rebuilt each run.
-    # print("Generating Box Plots...")
-    # os.makedirs("../figures/box", exist_ok=True)
-    # # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,
-    # # because of the GIL). Plotting stays in this process (matplotlib is not safe to share).
-    # with ProcessPoolExecutor(max_workers=len(datasets)) as pool:
-    #     futures = {pool.submit(_write_box_json, BASE_DIR, db, distributions, methods, query_percents_50): db
-    #                for db in datasets}
-    #     box_paths = {}
-    #     for fut in tqdm(as_completed(futures), total=len(futures)):
-    #         box_paths[futures[fut]] = fut.result()
-    # for db in datasets:
-    #     box_json_path = box_paths[db]
-    #     # Two figures per database: low (1/2/5%) and high (10/20/30%) query percents
-    #     # for part, queries in (("low", (1.0, 2.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
-    #     #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
-    #     #                       queries=queries, tag=f"_50x50_{part}")
-    #
-    #     plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
-    #                       queries=(1.0, 2.0, 5.0), tag=f"_50x50_low")
+    print(f"Generating Box Plots ({DEFAULT_GRID})...")
+    os.makedirs("../figures/box", exist_ok=True)
+    # One worker process per dataset builds + writes its JSON (CPU-bound Python: processes, not threads,
+    # because of the GIL). Plotting stays in this process (matplotlib is not safe to share).
+    with ProcessPoolExecutor(max_workers=len(datasets)) as pool:
+        futures = {pool.submit(_write_box_json, BASE_DIR, db, distributions, methods, query_percents_50, DEFAULT_GRID): db
+                   for db in datasets}
+        box_paths = {}
+        for fut in tqdm(as_completed(futures), total=len(futures)):
+            box_paths[futures[fut]] = fut.result()
+    for db in datasets:
+        box_json_path = box_paths[db]
+        # Two figures per database: low (1/2/3/5%) and high (10/20/30%) query percents
+        for part, queries in (("low", (1.0, 2.0, 3.0, 5.0)), ("high", (10.0, 20.0, 30.0))):
+            plot_mse_boxplots(box_json_path, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS,
+                              queries=queries, tag=f"_{DEFAULT_GRID}_{part}")
 
     # # HISTOGRAMS
     # print("Generating Histogram Plots...")
@@ -272,6 +271,6 @@ if __name__ == "__main__":
     # points_json = dump_3d_points(
     #     recon="../databases/16x16x14/nh/limits/nh_gaussian_p0.3_reconstruction.json",
     #     out="../figures/3d_recon/points_dump.json",
-    #     points="centroid",  # best | centroid | diameter | lowest-cost
+    #     points="ball",  # best | centroid | diameter | lowest-cost
     # )
     # plot_3d_reconstruction(points_json, OUTPUT_DIR)

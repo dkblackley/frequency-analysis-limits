@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import random
 import zlib
@@ -254,15 +255,49 @@ def _circle_from(*pts):
     return centre, float(np.linalg.norm(a - centre))
 
 
+def _ball_through(boundary):
+    """Smallest ball with every given point (affinely independent, or co-spherical) on its boundary: its
+    centre lies in their affine hull. (centre, radius); no points -> (None, -1), a ball containing nothing."""
+    if not boundary:
+        return None, -1.0
+    p0 = boundary[0]
+    if len(boundary) == 1:
+        return p0.copy(), 0.0
+    q = np.array(boundary[1:]) - p0
+    # centre = p0 + q^T lam with |centre - p_i| = |centre - p0| for every i: 2 q q^T lam = |q_i|^2
+    lam = np.linalg.lstsq(2.0 * q @ q.T, (q ** 2).sum(axis=1), rcond=None)[0]
+    centre = p0 + lam @ q
+    return centre, float(np.linalg.norm(centre - p0))
+
+
+def _min_enclosing_ball_nd(p, eps):
+    """Welzl (move-to-front form) in any dimension: the boundary set grows to at most d + 1 points, so the
+    recursion is at most d + 1 deep. p: unique points in random order."""
+    d = p.shape[1]
+
+    def mb(n, boundary):
+        c, r = _ball_through(boundary)
+        if len(boundary) == d + 1:
+            return c, r
+        for i in range(n):
+            if c is None or np.linalg.norm(p[i] - c) > r + eps:
+                c, r = mb(i, boundary + [p[i]])
+        return c, r
+
+    return mb(len(p), [])
+
+
 def min_enclosing_ball(points, seed=0):
-    """Smallest enclosing ball (circle) of 2D points: (centre, radius). Welzl's randomised incremental
-    algorithm (expected linear time), exact up to float rounding. Unlike the diameter midpoint, every point
-    is within the radius of the centre, and radius <= diameter / sqrt(3) in 2D (Jung's theorem).
+    """Smallest enclosing ball of points: (centre, radius). Welzl's randomised incremental algorithm
+    (expected linear time), exact up to float rounding. Unlike the diameter midpoint, every point is within
+    the radius of the centre, and radius <= diameter / sqrt(3) in 2D (Jung's theorem).
+    2D: the circle code below (what the 2D figures used). Any other dimension (e.g. New Hampshire, 3D):
+    _min_enclosing_ball_nd, the same algorithm with the ball through up to d + 1 boundary points.
     Example from the review: (0,0), (2,0), (1,2) -> centre (1, 0.75), radius 1.25."""
     p = np.unique(np.asarray(points, dtype=float), axis=0)
-    if p.shape[1] != 2:
-        raise NotImplementedError("min_enclosing_ball is implemented for 2D points only")
     p = p[np.random.default_rng(seed).permutation(len(p))]
+    if p.shape[1] != 2:
+        return _min_enclosing_ball_nd(p, 1e-9 * max(1.0, float(np.abs(p).max())))
     eps = 1e-9 * max(1.0, float(np.abs(p).max()))
 
     def inside(c, r, q):
@@ -352,6 +387,14 @@ def mass_centroid_mse(point_clouds, true_pts):
 # Even Less / Remin: fit_placement_space (every rotation/flip/shift, scale = largest that fits; no truth).
 # =========================================================
 
+def grid_dim(grid):
+    """Effective side length of a 2D grid name: '50x50' -> 50, '50x50_pad10' -> 70 (base + 2*pad)."""
+    m = re.match(r"^(\d+)x\d+(?:_pad(\d+))?", grid)
+    if m:
+        return int(m.group(1)) + 2 * (int(m.group(2)) if m.group(2) else 0)
+    return int(grid.split("x")[0])
+
+
 def baseline_path(base_dir, grid, db, dist, method, query_pct):
     tag = "even_less" if method == "even_less" else "classic"
     return f"{base_dir}/{grid}/{db}/{method}/{db}_prob{float(query_pct)}_{dist}_{grid}_{tag}.json"
@@ -375,7 +418,7 @@ def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=1000
     # every config got the same seed (fixed 2026-12-10)
     seed = zlib.crc32(f"{grid} {db} {dist} {method} {query_pct}".encode())
     true = np.array([p["true"] for p in data], dtype=float)
-    emb, n = [p["reconstructed"] for p in data], int(grid.split("x")[0])
+    emb, n = [p["reconstructed"] for p in data], grid_dim(grid)
     if space == "fit":
         return true, fit_placement_space(emb, n, num_samples=num_samples, seed=seed)
     return true, grid_placement_space(emb, n, num_samples=num_samples, seed=seed, keep_aspect=keep_aspect)
@@ -396,7 +439,7 @@ def lama_space(base_dir, grid, db, dist, query_pct):
     return true, dbs
 
 
-def build_box_data(base_dir, db, distributions, methods, query_percents, grid="50x50", num_samples=1000):
+def build_box_data(base_dir, db, distributions, methods, query_percents, grid="50x50_pad10", num_samples=1000):
     """Box-plot JSON for plot_mse_boxplots: {dist: {method: [[query, [MSE of every database]], ...]}}.
     MSE = calculate_mse to the truth. LAMa: every output database; baselines: num_samples from their space."""
     out = {}
@@ -418,13 +461,12 @@ def build_box_data(base_dir, db, distributions, methods, query_percents, grid="5
 from concurrent.futures import ProcessPoolExecutor
 from tqdm import tqdm
 
-def load_convex_mse_data(base_dir, datasets, methods, distributions, grid="15x15",
-                         limits_grid="15x15_average", query_percents=(10.0, 20.0, 30.0)):
+def load_convex_mse_data(base_dir, datasets, methods, distributions, grid="50x50_pad10",
+                         limits_grid="50x50_pad10", query_percents=(1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0)):
     """
-    grid:        folder (and file-name suffix) of the Even Less / Remin runs, e.g. "15x15" or "50x50".
+    grid:        folder (and file-name suffix) of the Even Less / Remin runs, e.g. "50x50_pad10" or "50x50".
     Returns nested[db][dist][method] = [(query, centroid MSE, diameter MSE, ball-centre MSE), ...].
-    limits_grid: folder of the LAMa runs. The paper's 15x15 numbers came from "15x15_average" (not on this
-                 machine); the 50x50 runs live in "50x50", the newer 15x15 runs in "15x15".
+    limits_grid: folder of the LAMa runs.
     """
     nested_data = {db: {dist: {meth: [] for meth in methods} for dist in distributions} for db in datasets}
     data_dir = f"{base_dir}/{grid}"
@@ -516,8 +558,8 @@ def load_limits_samples_mse(base_dir, datasets, distributions, target_query=10.0
 
     return nested_data
 
-def load_running_time_lines_data(base_dir, datasets, methods, distributions, grid="50x50", limits_grid="50x50",
-                                 query_percents=(10.0, 20.0, 30.0)):
+def load_running_time_lines_data(base_dir, datasets, methods, distributions, grid="50x50_pad10", limits_grid="50x50_pad10",
+                                 query_percents=(1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0)):
     """Loads running time data per query percent. Even Less / Remin from <grid>/<db>/{even_less,remin},
     LAMa from <limits_grid>/<db>/limits. (The paper's 15x15 version: grid="15x15", limits_grid="15x15_run_1".)"""
     nested_data = {db: {dist: {meth: [] for meth in methods} for dist in distributions} for db in datasets}
@@ -575,18 +617,18 @@ def load_running_time_lines_data(base_dir, datasets, methods, distributions, gri
 
     return nested_data
 
-def load_running_time_data(base_dir, datasets, methods, distributions):
-    """Loads running time data from the 50x50 directory results JSONs."""
+def load_running_time_data(base_dir, datasets, methods, distributions, grid="50x50_pad10"):
+    """Loads running time data from the grid directory results JSONs."""
     time_data = {db: {dist: {meth: 0.0 for meth in methods} for dist in distributions} for db in datasets}
-    dir_50x50 = os.path.join(base_dir, "50x50")
+    dir_grid = os.path.join(base_dir, grid)
 
-    if not os.path.exists(dir_50x50):
-        print(f"[SKIP] Directory {dir_50x50} does not exist.")
+    if not os.path.exists(dir_grid):
+        print(f"[SKIP] Directory {dir_grid} does not exist.")
         return time_data
 
     for db in datasets:
         for meth in methods:
-            method_dir = os.path.join(dir_50x50, db, meth)
+            method_dir = os.path.join(dir_grid, db, meth)
             if not os.path.exists(method_dir):
                 continue
 

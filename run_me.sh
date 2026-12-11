@@ -38,7 +38,7 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (10 GB, 2 h, see time_2d) so they start quickly.
+#      First attempts ask small (10 GB, 4 h, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
 # 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
@@ -189,10 +189,11 @@ configs() {
 # 1 h -> 0.6 h. first_consistent_secs in results (since Nov 20) gives the real time to consistency.
 time_2d() {
     local n=$1 h
-    # 2 h for every dataset (user's choice, 2026-12-10; 4 h for part of Dec 10, before that spitz 1 h,
-    # drink 2 h, others 3 h): failed runs resubmit themselves, so a short limit retries a new query sample
-    # sooner instead of grinding on a stalled one. 2 h -> LNS 1.45 h. TIME_2D_H overrides it.
-    h=${TIME_2D_H:-2}
+    # 4 h for every dataset (user's choice, 2026-12-10 night; 2 h earlier that evening: no highway run
+    # reached consistency in LNS 1.45 h; the 28 consistent highway results had first_consistent_secs
+    # 3.8k-11.2k s, 4 h -> LNS 3.15 h = 11.3k s covers all; before Dec 10 spitz 1 h, drink 2 h, others 3 h).
+    # Failed runs resubmit themselves. TIME_2D_H overrides it.
+    h=${TIME_2D_H:-4}
     echo "$h"
 }
 

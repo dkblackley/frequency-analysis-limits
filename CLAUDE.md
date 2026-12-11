@@ -229,7 +229,7 @@ run_me.sh: git pull --ff-only -> build_bin.slurm if bin/lama is older than src (
 `logs/resource_usage.tsv` (per job: state, elapsed/limit h, ACTUAL peak GB vs requested, progress from the
 log) -> submits each config without a finished pair-LNS result and not queued, job name
 `LAMa_<name>_<dist>_p<q>_<grid>`, logs in `logs/lama/<jobname>_<jobid>.{out,err}`. Sizing: first attempt
-10 GB / 16 CPUs / 2 h for every 2D dataset (since 2026-12-10, TIME_2D_H overrides; 4 h for part of Dec 10; before: 1 h spitz, 2 h drink,
+10 GB / 16 CPUs / 4 h for every 2D dataset (since 2026-12-10 night: highway first consistency took up to 11.2k s; TIME_2D_H overrides; 2 h for part of Dec 10; before: 1 h spitz, 2 h drink,
 3 h others, but highway successes all converged at 2.1-2.3 h, right at the 3 h job's LNS deadline), no longer x2 at <=2% (since 2026-11-20:
 every consistent Nov-20 run finished within 1.91 h, stalled ones fail and resubmit sooner; results now record
 `lns.first_consistent_secs`, and the log a 'Restart N reached consistency' line); OOM -> 2x memory (bigmem > 170 GB);

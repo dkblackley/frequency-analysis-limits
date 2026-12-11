@@ -46,7 +46,29 @@ databases/                  inputs and outputs (gitignored): databases/<grid>/<n
 Dataset names -> paper names: busstop=Shanghai, shopparis=Paris, cali=California, drink=Amsterdam,
 highway=Manhattan, spitz=Spitz, nh=New Hampshire (3D).
 
+## Data
+
+- Inputs: `databases/<grid>/<name>/<name>.json`.
+- LAMa outputs: `databases/<grid>/<name>/limits/` (`results_*.json` = run metadata,
+  `*_reconstruction.json` = list of output databases).
+- Baseline outputs: `databases/<grid>/<name>/{even_less,remin,reminp}/`.
+
 ## Building
 
 `RUSTFLAGS="" cargo build --release`. Run local experiments on a copy of the input data, not on
 `databases/` directly.
+
+## Cluster (hopper)
+
+- `ssh hopper` needs Duo. Open one master connection with `ssh -fN hopper`; later ssh calls reuse it.
+- Repo: `/scratch/dblackle/frequency-analysis-limits`. Container: `/scratch/dblackle/rust_env.sif`.
+- `bash run_me.sh` pulls, builds (`build_bin.slurm`) if needed, and submits Slurm jobs for configs
+  without results. `bash run_me.sh status` shows job status only; `DRY_RUN=1 bash run_me.sh` shows what
+  would be submitted. Job logs: `logs/lama/`.
+
+## Plotting
+
+Run from `plotting/` in a venv with numpy, scipy, matplotlib, tqdm. `main.py` is the entry point:
+each figure is a block you comment in or out. `data_loader.py` loads results and baselines and holds
+the alignment and MSE code; `working_rebuttal.py` prints the rebuttal tables; `falzon.py` builds
+Falzon et al.'s output from the true database. Other scripts are named after the figure or table they make.

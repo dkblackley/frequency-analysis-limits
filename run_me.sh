@@ -38,7 +38,7 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (10 GB, 4 h, see time_2d) so they start quickly.
+#      First attempts ask small (10 GB, 2 h, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
 # 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
@@ -189,11 +189,10 @@ configs() {
 # 1 h -> 0.6 h. first_consistent_secs in results (since Nov 20) gives the real time to consistency.
 time_2d() {
     local n=$1 h
-    # 4 h for every dataset since 2026-12-10 (was spitz 1 h, drink 2 h, others 3 h): on Dec 9-10 every
-    # successful highway run, and the slowest cali/shopparis/busstop ones, first reached consistency at
-    # 2.1-2.3 h, right against the 2.3 h LNS deadline of a 3 h job (63 of 72 highway jobs exited 3).
-    # 4 h -> LNS 3.15 h. TIME_2D_H overrides it.
-    h=${TIME_2D_H:-4}
+    # 2 h for every dataset (user's choice, 2026-12-10; 4 h for part of Dec 10, before that spitz 1 h,
+    # drink 2 h, others 3 h): failed runs resubmit themselves, so a short limit retries a new query sample
+    # sooner instead of grinding on a stalled one. 2 h -> LNS 1.45 h. TIME_2D_H overrides it.
+    h=${TIME_2D_H:-2}
     echo "$h"
 }
 
@@ -307,7 +306,9 @@ history_of() {
         FNR > 1 && $1 == n && $9 >= cut {
             rc = ($2 == self && self != "") ? selfrc : $11
             if (rc == "3") inc++; else oth++
-            a++; st = $3; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if ((st == "COMPLETED" || rc == "3") && $6 + 0 > okpk) okpk = $6 + 0
+            a++; st = $3
+            # the calling job is still RUNNING in sacct; the binary killed with SIGKILL (137) inside it was an OOM
+            if ($2 == self && self != "" && rc == "137") st = "OUT_OF_MEMORY"; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if ((st == "COMPLETED" || rc == "3") && $6 + 0 > okpk) okpk = $6 + 0
             if (st == "OUT_OF_MEMORY" && $7 + 0 > oomreq) oomreq = $7 + 0 }
         END { printf "%d %s %s %s %s %s %d %d %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0, inc + 0, oth + 0, oomreq + 0 }' "$RESETS" "$TSV"
 }
@@ -429,9 +430,10 @@ main() {
         esac
         # a config that completed before (e.g. an older code version), or ran to the end without a consistent
         # DB (exit 3, FAILED): its real peak + 50%, at least 8 GB (else a run that OOMed once, then exited 3,
-        # would go back to the default memory and OOM again)
+        # would go back to the default memory and OOM again), never below the default request (an 8 GB floor
+        # put 2D jobs at 8 GB, under the 10 GB default, and highway then OOMed at 8 GB)
         if [[ "$last" != OUT_OF_MEMORY ]] && awk -v p="$okpeak" 'BEGIN { exit !(p > 0) }'; then
-            mem=$(awk -v p="$okpeak" 'BEGIN { x = 1.5 * p; if (x < 8) x = 8; printf "%d", x + 0.5 }')
+            mem=$(awk -v p="$okpeak" -v m="$mem" 'BEGIN { x = 1.5 * p; if (x < m) x = m; printf "%d", x + 0.5 }')
         fi
         # never below 1.5x a request that already ran out of memory
         mem=$(awk -v m="$mem" -v o="$oomreq" 'BEGIN { x = 1.5 * o; if (m > x) x = m; printf "%d", x + 0.5 }')

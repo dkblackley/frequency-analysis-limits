@@ -229,7 +229,7 @@ run_me.sh: git pull --ff-only -> build_bin.slurm if bin/lama is older than src (
 `logs/resource_usage.tsv` (per job: state, elapsed/limit h, ACTUAL peak GB vs requested, progress from the
 log) -> submits each config without a finished pair-LNS result and not queued, job name
 `LAMa_<name>_<dist>_p<q>_<grid>`, logs in `logs/lama/<jobname>_<jobid>.{out,err}`. Sizing: first attempt
-10 GB / 16 CPUs / 4 h for every 2D dataset (since 2026-12-10, TIME_2D_H overrides; before: 1 h spitz, 2 h drink,
+10 GB / 16 CPUs / 2 h for every 2D dataset (since 2026-12-10, TIME_2D_H overrides; 4 h for part of Dec 10; before: 1 h spitz, 2 h drink,
 3 h others, but highway successes all converged at 2.1-2.3 h, right at the 3 h job's LNS deadline), no longer x2 at <=2% (since 2026-11-20:
 every consistent Nov-20 run finished within 1.91 h, stalled ones fail and resubmit sooner; results now record
 `lns.first_consistent_secs`, and the log a 'Restart N reached consistency' line); OOM -> 2x memory (bigmem > 170 GB);
@@ -248,7 +248,9 @@ resets the count, `-n all -d all -p all` wipes every 2D sampled result). Since 2
 THEMSELVES: run_me.sh passes LAMA_RESUBMIT=name:dist:prob:noise, and when the binary exits (3 = no consistent
 DB, or anything else) run_lama_one.slurm runs `NO_PULL=1 bash run_me.sh <name>` narrowed to that config with
 RUN_ME_SELF_JOB=<its job id> (excluded from the queued list), so the run is resubmitted (same sizing, same
-caps) or the config merged, without logging in. OOM/TIMEOUT kills can't do this (rerun by hand);
+caps) or the config merged, without logging in. Slurm OOM/TIMEOUT kills of the whole job can't do this (rerun by hand); an OOM kill of the binary INSIDE the container
+(exit 137, the script continues) does self-resubmit and counts as OUT_OF_MEMORY (2x memory; before Dec 10 evening it
+was resubmitted at 8 GB, below the 10 GB default, and OOMed again);
 SELF_RESUBMIT=0 turns it off; high-dim jobs never do it. Partitions: normal (7 days, 180 GB+ nodes),
 bigmem (12 x 1 TB, 8 x 2 TB, 2 x 4 TB; MaxMemPerNode unlimited, no QOS memory cap; <= 1900G fits any >= 2 TB node).
 5D/6D status (2026-12-07): 6D never wrote a result (30%: t = 1 start failed 8 x 3.2 h at 250 GB; 1%: start failed

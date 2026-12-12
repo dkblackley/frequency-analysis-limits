@@ -291,18 +291,40 @@ progress_of() { # log file -> short description of where the run is
 
 # ---------------------------------------------------------------- 4. resource_usage.tsv
 refresh_usage() {
+    local filter="${1:-}"
     mkdir -p logs
     local since; since=$(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)
     local tmp; tmp=$(mktemp)
-    # job lines and their .batch step (which carries MaxRSS)
-    sacct -u "$USER" -S "$since" -n -P \
-        --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit,ExitCode 2>/dev/null > "$tmp"
+    # job lines and their .batch step (which carries MaxRSS); retry briefly if slurmdbd hiccups
+    local ok=0 attempt
+    for attempt in 1 2 3; do
+        if sacct -u "$USER" -S "$since" -n -P \
+            --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit,ExitCode 2>/dev/null > "$tmp"; then
+            if [[ -z "${RUN_ME_SELF_JOB:-}" ]] || grep -q "^${RUN_ME_SELF_JOB}|" "$tmp"; then
+                ok=1
+                break
+            fi
+        fi
+        sleep 2
+    done
+    if (( ! ok )); then
+        rm -f "$tmp"
+        echo "ERROR: sacct failed or did not return job ${RUN_ME_SELF_JOB:-}; aborting to avoid submitting with incomplete history" >&2
+        return 1
+    fi
+    local out; out=$(mktemp "${TSV}.tmp.XXXXXX")
     {
         printf "job_name\tjob_id\tstate\telapsed_h\tlimit_h\tpeak_gb\treq_gb\tcpus\tsubmitted\tprogress\texit_code\n"
-        awk -F'|' '
+        awk -F'|' -v filt="$filter" '
+            BEGIN {
+                if (filt != "") {
+                    m = split(filt, arr, "|")
+                    for (i = 1; i <= m; i++) want[arr[i]] = 1
+                }
+            }
             $1 ~ /\.batch$/ { id = $1; sub(/\.batch$/, "", id); rss[id] = $7; next }
             $1 ~ /\./ { next }
-            $2 ~ /^LAMa_/ { order[++n] = $1; line[$1] = $0 }
+            $2 ~ /^LAMa_/ && (filt == "" || ($2 in want)) { order[++n] = $1; line[$1] = $0 }
             END { for (i = 1; i <= n; i++) { id = order[i]; print line[id] "|" rss[id] } }' "$tmp" |
         while IFS='|' read -r id name state elapsed limit reqmem _ cpus submit exitc rss; do
             state=${state%% *}
@@ -314,7 +336,8 @@ refresh_usage() {
             printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$id" "$state" "$(to_hours "$elapsed")" \
                 "$(to_hours "$limit")" "$(to_gb "$rss")" "$(to_gb "$reqmem")" "$cpus" "$submit" "$prog" "${exitc%%:*}"
         done
-    } > "$TSV"
+    } > "$out"
+    mv -f "$out" "$TSV"
     rm -f "$tmp"
 }
 
@@ -359,10 +382,11 @@ main() {
     fi
 
     local ts; ts=$(date +%Y%m%d_%H%M%S)
+    local log_file="logs/run_me/${ts}${RUN_ME_SELF_JOB:+_job${RUN_ME_SELF_JOB}}.log"
     mkdir -p logs/run_me "$LOGDIR"
-    exec > >(tee -a "logs/run_me/$ts.log") 2>&1
+    exec > >(tee -a "$log_file") 2>&1
     echo "run_me.sh $(date +%FT%T)  mode: $mode${DRY_RUN:+  (DRY_RUN: nothing is submitted)}"
-    git log -1 --format='   code: %h %ci %s'
+    command -v git >/dev/null 2>&1 && git log -1 --format='   code: %h %ci %s'
 
     # 2. exec bits
     chmod u+x ./*.sh ./*.slurm 2>/dev/null || true
@@ -370,8 +394,12 @@ main() {
     # queued/running LAMa jobs, by name
     # (RUN_ME_SELF_JOB: run from inside a finishing 2D job, see run_lama_one.slurm; that job is still in
     # squeue while it runs this, so it must not count as queued or its own run is never resubmitted)
-    local queued; queued=$(squeue -u "$USER" -h -o "%i %j" 2>/dev/null |
-        awk -v self="${RUN_ME_SELF_JOB:-}" '$1 != self && $2 ~ /^LAMa_/ { print $2 }' | sort -u)
+    local squeue_out
+    if ! squeue_out=$(squeue -u "$USER" -h -o "%i %j" 2>/dev/null); then
+        echo "ERROR: squeue failed; aborting to avoid duplicate submissions" >&2
+        exit 1
+    fi
+    local queued; queued=$(awk -v self="${RUN_ME_SELF_JOB:-}" '$1 != self && $2 ~ /^LAMa_/ { print $2 }' <<< "$squeue_out" | sort -u)
 
     # 3. binary
     local dep=""
@@ -397,9 +425,17 @@ main() {
     fi
 
     # 4. usage
+    # Self-resubmit jobs use a private, config-filtered TSV so concurrent finishing jobs never
+    # race on logs/resource_usage.tsv (and finish in ~1 s instead of scanning thousands of jobs).
+    local filter_jns=""
+    if [[ -n "${RUN_ME_SELF_JOB:-}" ]]; then
+        TSV=$(mktemp "${TMPDIR:-/tmp}/lama_usage.XXXXXX")
+        trap 'rm -f "$TSV"' EXIT
+        filter_jns=$(while read -r key _; do job_name "$key"; done < <(configs "$@") | paste -sd'|' -)
+    fi
     echo "== $TSV"
-    refresh_usage
-    echo "   $(($(wc -l < "$TSV") - 1)) LAMa jobs since $(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)"
+    refresh_usage "$filter_jns" || exit 1
+    echo "   $(($(wc -l < "$TSV") - 1)) LAMa jobs since $(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)${filter_jns:+ (this config only)}"
 
     # 5. submit
     local n_done=0 n_queued=0 n_sub=0 n_giveup=0
@@ -569,8 +605,8 @@ main() {
     echo "== status ($n_done done, $n_queued queued/running, $n_sub submitted now, $n_giveup gave up)"
     printf '%s\n' "${status_lines[@]}" | sort
     echo
-    echo "Per job (actual peak memory vs requested, how far it got): column -t -s\$'\\t' $TSV | less -S"
-    echo "Saved to logs/run_me/$ts.log. Later: bash run_me.sh status"
+    echo "Per job (actual peak memory vs requested, how far it got): column -t -s\$'\\t' logs/resource_usage.tsv | less -S"
+    echo "Saved to $log_file. Later: bash run_me.sh status"
 }
 
 # main is called on the last line, so bash has read the whole file before git pull can change it

@@ -126,12 +126,15 @@ def main():
     out["time_taken_per_run"] = {lab: s["time_taken"] for lab, s in per_source.items()}
 
     os.makedirs(out_dir, exist_ok=True)
-    with open(out_rec + ".tmp", "w") as fh:
+    pid = os.getpid()
+    tmp_rec = f"{out_rec}.tmp.{pid}"
+    tmp_res = f"{out_res}.tmp.{pid}"
+    with open(tmp_rec, "w") as fh:
         json.dump(merged, fh)
-    os.replace(out_rec + ".tmp", out_rec)
-    with open(out_res + ".tmp", "w") as fh:
+    os.replace(tmp_rec, out_rec)
+    with open(tmp_res, "w") as fh:
         json.dump(out, fh, indent=2)
-    os.replace(out_res + ".tmp", out_res)
+    os.replace(tmp_res, out_res)
     used = ", ".join(f"{lab} {s['used']}" for lab, s in per_source.items())
     print(f"{stem}: merged {len(merged)} databases ({used}{'; ' + ', '.join(skipped) if skipped else ''})")
     return 0

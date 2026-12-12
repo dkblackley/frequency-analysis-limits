@@ -22,6 +22,8 @@
 //! tables). Opt-in: --lazy-pairs (default is the table path). Tests: `perfect_lazy_pairs_match_tables` in
 //! tests/integration.rs.
 
+use crate::LAMA::query::QueryDistribution;
+use crate::{DomPair, Value};
 use log::info;
 use pumpkin_solver::core::proof::{ConstraintTag, InferenceCode};
 use pumpkin_solver::core::propagation::{
@@ -33,7 +35,14 @@ use pumpkin_solver::core::state::PropagationStatusCP;
 use pumpkin_solver::core::variables::DomainId;
 use pumpkin_solver::core::{conjunction, declare_inference_label, predicate};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
+
+#[inline]
+fn tri_index(i: usize, j: usize, n: usize) -> usize {
+    debug_assert!(i < j && j < n);
+    i * n - i * (i + 1) / 2 + (j - i - 1)
+}
 
 /// Which (a, b) value pairs each pair of records allows. Records are indexed by their solver
 /// variable index. Bits of the pair (i, j), i < j, start at `offsets[tri(i, j)]`; bit
@@ -45,6 +54,229 @@ pub struct PairBits {
     /// u64::MAX: no constraint between the two records (no candidates, or an empty table)
     offsets: Vec<u64>,
     bits: Vec<u64>,
+}
+
+/// On-the-fly pair oracle for `--lazy-pairs` when `PairBits` would be huge (e.g. `flat` on 70x70,
+/// where every record has all 4,900 cells as t = 1 candidates and `PairBits` would need up to
+/// 3.8 TB). Stores only observed pair probabilities (`O(n^2)`, <= 10 MB) and expected MBQ
+/// probabilities in a dense triangular array (`O(|Q|)`, ~49 MB on 70x70), checking
+/// `|obs(i, j) - exp(mbq(a, b))| <= eps` in O(dims) with zero heap allocations.
+pub struct DirectPairOracle {
+    n: usize,
+    dims: usize,
+    low: Vec<Value>,
+    sizes: Vec<usize>,
+    strides: Vec<usize>,
+    /// Flat coordinates: `coords[val * dims + d]`
+    coords: Vec<Value>,
+    /// Triangular array of observed probabilities for `(i, j)` (`i < j`); `f64::NAN` = unconstrained.
+    obs_probs: Vec<f64>,
+    /// Expected cumulative probability indexed by `QueryDistribution::mbq_flat_index`.
+    exp_probs_by_mbq: Vec<f64>,
+    active_eps: f64,
+}
+
+impl std::fmt::Debug for DirectPairOracle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DirectPairOracle {{ n: {}, pairs: {}, queries: {}, eps: {} }}",
+            self.n,
+            self.obs_probs.len(),
+            self.exp_probs_by_mbq.len(),
+            self.active_eps
+        )
+    }
+}
+
+impl DirectPairOracle {
+    /// Build from the observed and expected cumulative probability maps of a perfect-setting run.
+    pub fn build(
+        enc_of_var: &[i64],
+        cands: &[Vec<i64>],
+        low: &[Value],
+        high: &[Value],
+        value_coords: &[Vec<Value>],
+        obs_prob_map: &FxHashMap<DomPair, f64>,
+        exp_prob_map: &FxHashMap<DomPair, f64>,
+        active_eps: f64,
+    ) -> (Self, Vec<Vec<i64>>) {
+        let n = enc_of_var.len();
+        let dims = low.len();
+        let (sizes, strides, total_q) = QueryDistribution::mbq_layout(low, high);
+
+        let mut exp_probs_by_mbq = vec![0.0f64; total_q];
+        for (mbq, &prob) in exp_prob_map {
+            let idx = QueryDistribution::mbq_flat_index(&mbq.0, &mbq.1, low, &sizes, &strides);
+            exp_probs_by_mbq[idx] = prob;
+        }
+
+        let mut coords = Vec::with_capacity(value_coords.len() * dims);
+        for pt in value_coords {
+            coords.extend_from_slice(pt);
+        }
+
+        let num_pairs = n * n.saturating_sub(1) / 2;
+        let mut obs_probs = vec![f64::NAN; num_pairs];
+        let mut enc_tuples = Vec::with_capacity(num_pairs);
+
+        // Precompute fast lookup for observed probabilities using the same flat MBQ layout.
+        let obs_by_mbq: Option<Vec<f64>> = if std::ptr::eq(obs_prob_map, exp_prob_map) {
+            None // reuse exp_probs_by_mbq directly
+        } else {
+            let mut v = vec![0.0f64; total_q];
+            for (mbq, &prob) in obs_prob_map {
+                let idx = QueryDistribution::mbq_flat_index(&mbq.0, &mbq.1, low, &sizes, &strides);
+                v[idx] = prob;
+            }
+            Some(v)
+        };
+        let obs_table = obs_by_mbq.as_deref().unwrap_or(&exp_probs_by_mbq);
+
+        for i in 0..n {
+            if cands[i].is_empty() {
+                continue;
+            }
+            let ei = enc_of_var[i];
+            let ci_off = ei as usize * dims;
+            for j in i + 1..n {
+                if cands[j].is_empty() {
+                    continue;
+                }
+                let ej = enc_of_var[j];
+                let cj_off = ej as usize * dims;
+                let mut mbq_idx = 0usize;
+                for d in 0..dims {
+                    let ca = coords[ci_off + d];
+                    let cb = coords[cj_off + d];
+                    let lo = (ca.min(cb) - low[d]) as usize;
+                    let hi = (ca.max(cb) - low[d]) as usize;
+                    mbq_idx += QueryDistribution::interval_tri_index(lo, hi, sizes[d]) * strides[d];
+                }
+                obs_probs[tri_index(i, j, n)] = obs_table[mbq_idx];
+                enc_tuples.push(vec![ei.min(ej), ei.max(ej)]);
+            }
+        }
+
+        let obs_mb = obs_probs.len() as f64 * 8.0 / 1e6;
+        let exp_mb = exp_probs_by_mbq.len() as f64 * 8.0 / 1e6;
+        info!(
+            "Direct lazy pair oracle: {} constrained pairs, {:.1} MB (obs {:.1} MB + exp {:.1} MB, no pair bitset built)",
+            enc_tuples.len(),
+            obs_mb + exp_mb,
+            obs_mb,
+            exp_mb
+        );
+
+        (
+            Self {
+                n,
+                dims,
+                low: low.to_vec(),
+                sizes,
+                strides,
+                coords,
+                obs_probs,
+                exp_probs_by_mbq,
+                active_eps,
+            },
+            enc_tuples,
+        )
+    }
+
+    #[inline]
+    pub fn is_constrained(&self, i: usize, j: usize) -> bool {
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        !self.obs_probs[tri_index(lo, hi, self.n)].is_nan()
+    }
+
+    #[inline]
+    pub fn allows_val(&self, i: usize, a: i32, j: usize, b: i32) -> bool {
+        if a == b {
+            return false;
+        }
+        let (lo_i, hi_i) = if i < j { (i, j) } else { (j, i) };
+        let obs = self.obs_probs[tri_index(lo_i, hi_i, self.n)];
+        if obs.is_nan() {
+            return true;
+        }
+        let a_off = a as usize * self.dims;
+        let b_off = b as usize * self.dims;
+        let mut mbq_idx = 0usize;
+        for d in 0..self.dims {
+            let ca = self.coords[a_off + d];
+            let cb = self.coords[b_off + d];
+            let lo = (ca.min(cb) - self.low[d]) as usize;
+            let hi = (ca.max(cb) - self.low[d]) as usize;
+            mbq_idx += QueryDistribution::interval_tri_index(lo, hi, self.sizes[d]) * self.strides[d];
+        }
+        (obs - self.exp_probs_by_mbq[mbq_idx]).abs() <= self.active_eps
+    }
+}
+
+/// Shared pair-constraint oracle used by `LazyPairTable` and `CpModel::solve_partition`.
+#[derive(Debug)]
+pub enum LazyPairOracle {
+    Bits(PairBits),
+    Direct(DirectPairOracle),
+}
+
+impl LazyPairOracle {
+    #[inline]
+    pub fn num_vars(&self) -> usize {
+        match self {
+            LazyPairOracle::Bits(b) => b.n,
+            LazyPairOracle::Direct(d) => d.n,
+        }
+    }
+
+    #[inline]
+    pub fn is_constrained(&self, i: usize, j: usize) -> bool {
+        match self {
+            LazyPairOracle::Bits(b) => b.offset(i, j).is_some(),
+            LazyPairOracle::Direct(d) => d.is_constrained(i, j),
+        }
+    }
+
+    #[inline]
+    pub fn cand_index(&self, i: usize, a: i32) -> Option<usize> {
+        match self {
+            LazyPairOracle::Bits(b) => b.cands[i].binary_search(&(a as i64)).ok(),
+            LazyPairOracle::Direct(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn allows_val(&self, i: usize, a: i32, j: usize, b: i32) -> bool {
+        let ia = self.cand_index(i, a);
+        self.allows_val_with_ia(i, a, ia, j, b)
+    }
+
+    #[inline]
+    pub fn allows_val_with_ia(
+        &self,
+        i: usize,
+        a: i32,
+        ia: Option<usize>,
+        j: usize,
+        b: i32,
+    ) -> bool {
+        match self {
+            LazyPairOracle::Bits(bits) => {
+                let Some(off) = bits.offset(i, j) else {
+                    return true;
+                };
+                let Some(ia) = ia else {
+                    return false;
+                };
+                let Ok(ib) = bits.cands[j].binary_search(&(b as i64)) else {
+                    return false;
+                };
+                bits.allowed(off, i, ia, j, ib)
+            }
+            LazyPairOracle::Direct(direct) => direct.allows_val(i, a, j, b),
+        }
+    }
 }
 
 /// What building the bits found, for the translator's bookkeeping (same numbers the tables gave).
@@ -66,8 +298,7 @@ impl std::fmt::Debug for PairBits {
 
 impl PairBits {
     fn tri(&self, i: usize, j: usize) -> usize {
-        debug_assert!(i < j);
-        i * self.n - i * (i + 1) / 2 + (j - i - 1)
+        tri_index(i, j, self.n)
     }
 
     /// Offset of the pair's bits, None if the two records are unconstrained.
@@ -186,8 +417,15 @@ declare_inference_label!(LazyPairTableLabel);
 #[derive(Clone)]
 pub struct LazyPairTable {
     pub vars: Vec<DomainId>,
-    pub pairs: Arc<PairBits>,
+    pub pairs: Arc<LazyPairOracle>,
     pub constraint_tag: ConstraintTag,
+    /// Optional per-variable map from Pumpkin's compact variable domain `0..doms[i].len()-1`
+    /// to true flattened grid values. When `Some`, Pumpkin only allocates `doms[i].len()`
+    /// order-encoding literals per variable instead of `max(d) - min(d) + 1`.
+    pub dom_maps: Option<Vec<Vec<i32>>>,
+    /// When `dom_maps` is `Some`, also enforce `AllDifferent` over the mapped true grid values
+    /// (since Pumpkin's compact indices are per-variable and not directly comparable).
+    pub all_different: bool,
 }
 
 impl PropagatorConstructor for LazyPairTable {
@@ -201,7 +439,10 @@ impl PropagatorConstructor for LazyPairTable {
             pending: (0..self.vars.len()).collect(), // first call: whatever is fixed at the root
             vars: self.vars,
             pairs: self.pairs,
+            dom_maps: self.dom_maps,
+            all_different: self.all_different,
             inference_code: InferenceCode::new(self.constraint_tag, LazyPairTableLabel),
+            to_remove: Vec::new(),
         }
     }
 }
@@ -209,40 +450,93 @@ impl PropagatorConstructor for LazyPairTable {
 #[derive(Clone)]
 pub struct LazyPairTablePropagator {
     vars: Vec<DomainId>,
-    pairs: Arc<PairBits>,
+    pairs: Arc<LazyPairOracle>,
+    dom_maps: Option<Vec<Vec<i32>>>,
+    all_different: bool,
     /// Records assigned since the last propagation (re-checking one is harmless, skipping one is not)
     pending: Vec<usize>,
     inference_code: InferenceCode,
+    /// Scratch buffer reused across calls so propagating never allocates
+    to_remove: Vec<i32>,
 }
 
 impl LazyPairTablePropagator {
-    /// Record i is fixed to a: remove from every constrained partner j each value b with (a, b) not a
-    /// row of the pair's table. Partners that become fixed are queued in `work`.
-    fn process(&self, i: usize, context: &mut PropagationContext, work: &mut Vec<usize>) -> PropagationStatusCP {
+    /// Record i is fixed to a_raw: remove from every constrained partner j (and every j != i when
+    /// `all_different` is enabled) each value b_raw in j's current domain whose mapped grid value
+    /// violates pair consistency or distinctness. Partners that become fixed are queued in `work`.
+    fn process_with_buf(
+        &self,
+        i: usize,
+        context: &mut PropagationContext,
+        work: &mut Vec<usize>,
+        to_remove: &mut Vec<i32>,
+    ) -> PropagationStatusCP {
         let xi = self.vars[i];
-        let Some(a) = context.fixed_value(&xi) else { return Ok(()) };
-        let p = &*self.pairs;
-        let ia = p.cands[i].binary_search(&(a as i64)).ok();
-        for j in 0..p.n {
+        let Some(a_raw) = context.fixed_value(&xi) else { return Ok(()) };
+        let a = match &self.dom_maps {
+            Some(maps) => maps[i][a_raw as usize],
+            None => a_raw,
+        };
+        let oracle = &*self.pairs;
+        let n = oracle.num_vars();
+        let ia = oracle.cand_index(i, a);
+        for j in 0..n {
             if j == i {
                 continue;
             }
-            let Some(off) = p.offset(i, j) else { continue };
+            let constrained = oracle.is_constrained(i, j);
+            if !constrained && !self.all_different {
+                continue;
+            }
             let xj = self.vars[j];
-            for (ib, &b) in p.cands[j].iter().enumerate() {
-                let b = b as i32;
-                if !context.contains(&xj, b) {
-                    continue;
+            // Fast path: j is already fixed -> O(1) check instead of iterating domains.
+            if let Some(b_raw) = context.fixed_value(&xj) {
+                let b = match &self.dom_maps {
+                    Some(maps) => maps[j][b_raw as usize],
+                    None => b_raw,
+                };
+                let ok = (!self.all_different || a != b)
+                    && (!constrained || oracle.allows_val_with_ia(i, a, ia, j, b));
+                if !ok {
+                    context.post(
+                        predicate!(xj != b_raw),
+                        (conjunction!([xi == a_raw]), &self.inference_code),
+                    )?;
                 }
-                if ia.is_some_and(|ia| p.allowed(off, i, ia, j, ib)) {
-                    continue;
+                continue;
+            }
+            to_remove.clear();
+            match &self.dom_maps {
+                Some(maps) => {
+                    let map_j = &maps[j];
+                    for b_raw in context.iterate_domain(&xj) {
+                        let b = map_j[b_raw as usize];
+                        let ok = (!self.all_different || a != b)
+                            && (!constrained || oracle.allows_val_with_ia(i, a, ia, j, b));
+                        if !ok {
+                            to_remove.push(b_raw);
+                        }
+                    }
                 }
-                context.post(predicate!(xj != b), (conjunction!([xi == a]), &self.inference_code))?;
-                if context.is_fixed(&xj) {
-                    work.push(j);
+                None => {
+                    for b_raw in context.iterate_domain(&xj) {
+                        let ok = (!self.all_different || a != b_raw)
+                            && (!constrained || oracle.allows_val_with_ia(i, a, ia, j, b_raw));
+                        if !ok {
+                            to_remove.push(b_raw);
+                        }
+                    }
                 }
             }
-            // values of j outside C_j are removed by j's t = 1 table
+            for &b_raw in to_remove.iter() {
+                context.post(
+                    predicate!(xj != b_raw),
+                    (conjunction!([xi == a_raw]), &self.inference_code),
+                )?;
+            }
+            if !to_remove.is_empty() && context.is_fixed(&xj) {
+                work.push(j);
+            }
         }
         Ok(())
     }
@@ -260,16 +554,22 @@ impl Propagator for LazyPairTablePropagator {
 
     fn propagate(&mut self, mut context: PropagationContext) -> PropagationStatusCP {
         let mut work = std::mem::take(&mut self.pending);
-        while let Some(i) = work.pop() {
-            self.process(i, &mut context, &mut work)?;
-        }
-        Ok(())
+        let mut to_remove = std::mem::take(&mut self.to_remove);
+        let res = (|| {
+            while let Some(i) = work.pop() {
+                self.process_with_buf(i, &mut context, &mut work, &mut to_remove)?;
+            }
+            Ok(())
+        })();
+        self.to_remove = to_remove;
+        res
     }
 
     fn propagate_from_scratch(&self, mut context: PropagationContext) -> PropagationStatusCP {
         let mut work: Vec<usize> = (0..self.vars.len()).collect();
+        let mut to_remove = Vec::new();
         while let Some(i) = work.pop() {
-            self.process(i, &mut context, &mut work)?;
+            self.process_with_buf(i, &mut context, &mut work, &mut to_remove)?;
         }
         Ok(())
     }

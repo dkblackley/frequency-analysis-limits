@@ -91,40 +91,95 @@ def plot_reconstruction_histograms(json_path, dataset, dist, output_dir, method_
 
 
 
-def plot_lama_flat_distributions(base_dir, dataset, output_dir):
+def _stream_reconstruction_mses(path, chunk_size=4 * 1024 * 1024):
+    """Stream-read a `[ [ {true, reconstructed}, ... ], ... ]` reconstruction JSON file
+    one database at a time so multi-GB files (e.g. 1M DBs ~ 13 GB) use O(1) RAM."""
+    decoder = json.JSONDecoder()
+    mses = []
+    buf = ""
+    idx = 0
+    eof = False
+
+    def refill(f):
+        nonlocal buf, idx, eof
+        if idx > 0:
+            buf = buf[idx:]
+            idx = 0
+        chunk = f.read(chunk_size)
+        if not chunk:
+            eof = True
+            return False
+        buf += chunk
+        return True
+
+    with open(path, 'r') as f:
+        # Advance to opening '[' of the outer list
+        while True:
+            while idx < len(buf) and buf[idx] in ' \t\r\n':
+                idx += 1
+            if idx < len(buf):
+                if buf[idx] != '[':
+                    raise ValueError(f"Expected '[' at start of {path}")
+                idx += 1
+                break
+            if not refill(f):
+                return mses
+
+        # Decode one database (`run`) at a time
+        while True:
+            while True:
+                while idx < len(buf) and buf[idx] in ' \t\r\n,':
+                    idx += 1
+                if idx < len(buf):
+                    break
+                if not refill(f):
+                    return mses
+            if buf[idx] == ']':
+                return mses
+
+            while True:
+                try:
+                    run, idx = decoder.raw_decode(buf, idx)
+                    break
+                except json.JSONDecodeError:
+                    if not refill(f):
+                        raise
+
+            mses.append(calculate_mse(
+                [p["true"] for p in run],
+                [p["reconstructed"] for p in run],
+            ))
+            if idx >= chunk_size:
+                buf = buf[idx:]
+                idx = 0
+
+
+def plot_lama_flat_distributions(base_dir, dataset, output_dir, grid="50x50_pad10"):
     """Replaces plot_lama_distributions from flat_dist_hist.rs"""
     distributions = ["gaussian", "uniform", "flat"]
     dist_to_mse = {}
 
-    # 1. Load the Data dynamically
+    # 1. Load the Data dynamically (new _p1 naming first, legacy _e0_d* fallback for 15x15)
     for dist in distributions:
-
-        # path = f"{base_dir}/15x15/{dataset}/limits/{dataset}_{dist}_e0_d0.001_reconstruction.json"
-        path = f"{base_dir}/15x15/{dataset}/limits/{dataset}_{dist}_e0_d0.1_reconstruction.json"
-
-        if not os.path.exists(path):
-            # Fallback for spitz or others needing d0.1
-            path = f"{base_dir}/15x15/{dataset}/limits/{dataset}_{dist}_e0_d0.001_reconstruction.json"
-            # path = f"{base_dir}/15x15/{dataset}/limits/{dataset}_{dist}_e0_d0.1_reconstruction.json"
-
-
-        if not os.path.exists(path):
-            print(f"[SKIP] LAMa Flat data not found: {path}")
+        candidates = [
+            f"{base_dir}/{grid}/{dataset}/limits/{dataset}_{dist}_p1_reconstruction.json",
+            f"{base_dir}/{grid}/{dataset}/limits/{dataset}_{dist}_e0_d0.1_reconstruction.json",
+            f"{base_dir}/{grid}/{dataset}/limits/{dataset}_{dist}_e0_d0.001_reconstruction.json",
+        ]
+        path = next((p for p in candidates if os.path.exists(p)), None)
+        if path is None:
+            print(f"[SKIP] LAMa Flat data not found: {candidates[0]}")
             continue
 
-        with open(path, 'r') as f:
-            all_data = json.load(f)
+        mses = _stream_reconstruction_mses(path)
 
-        mses = []
-        for run in all_data:
-            # Assuming you still have the calculate_mse() function from your first file
-            true_pts = [p["true"] for p in run]
-            recon_pts = [p["reconstructed"] for p in run]
-            mses.append(calculate_mse(true_pts, recon_pts))
+        if mses:
+            print(f"{dataset} ({grid}) {dist}: {len(mses)} DBs, "
+                  f"min MSE {min(mses):.2f}, max MSE {max(mses):.2f}")
+            dist_to_mse[dist] = mses
 
-        dist_to_mse[dist] = mses
-
-    n_cols = len(dist_to_mse)
+    plot_dists = [d for d in distributions if d in dist_to_mse]
+    n_cols = len(plot_dists)
     if n_cols == 0:
         return
 
@@ -139,14 +194,13 @@ def plot_lama_flat_distributions(base_dir, dataset, output_dir):
     lama_color = '#0072B2'
 
     # 3. Plot Histograms
-    for ax, dist in zip(axes, distributions):
-        mses = dist_to_mse.get(dist, [])
-        if not mses:
-            continue
+    for i, (ax, dist) in enumerate(zip(axes, plot_dists)):
+        mses = dist_to_mse[dist]
 
         min_mse = 0.0
-        local_max_mse = max(mses) if mses else 0.0
-        local_max_mse = 1.0 if local_max_mse <= 0.0 else local_max_mse * 1.05
+        raw_max = max(mses)
+        all_zero = raw_max <= 0.0
+        local_max_mse = 1.0 if all_zero else raw_max * 1.05
 
         bins = np.linspace(min_mse, local_max_mse, 7)
 
@@ -154,34 +208,27 @@ def plot_lama_flat_distributions(base_dir, dataset, output_dir):
 
         ax.set_title(f'{dist.capitalize()} Dist.', fontsize=FONT_SIZE + 25, loc='center', x=0.55)
 
-        if ax == axes[1]:
+        if i == n_cols // 2:
             ax.set_xlabel('MSE', fontsize=FONT_SIZE + 30)
 
-        if local_max_mse == 1.0:
-            ax.set_xticklabels(['0', '2', '4', '6'], fontsize=FONT_SIZE + 10)
-            ax.set_ylim(0,2)
+        if all_zero and len(mses) <= 2:
+            ax.set_ylim(0, 2)
 
-        if ax == axes[0]:
+        if i == 0:
             ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE - 1, y=0.4)
 
         ax.tick_params(axis='x', labelsize=FONT_SIZE - 10)
         ax.tick_params(axis='y', labelsize=FONT_SIZE - 10)
 
         ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
-
         ax.yaxis.set_major_formatter(FuncFormatter(format_y_axis))
 
-        if local_max_mse == 1.0:
-            # 1. Set the physical anchor points first (this clears the warning)
-            ax.set_xticks([0.0, 0.33, 0.66, 1.0])
-
-            # 2. Then set your custom text strings
-            ax.set_xticklabels(['0', '2', '4', '6'], fontsize=FONT_SIZE - 10)
+        if all_zero:
+            ax.set_xticks([0.0, 0.5, 1.0])
+            ax.set_xticklabels(['0', '0.5', '1'], fontsize=FONT_SIZE - 10)
         else:
-            # Only apply the automatic locator and formatter if we ARE NOT using custom labels
             ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
             ax.xaxis.set_major_formatter(FuncFormatter(format_y_axis))
-
 
         ax.grid(axis='y', linestyle='--', alpha=0.7)
 

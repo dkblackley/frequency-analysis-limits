@@ -234,7 +234,7 @@ if __name__ == "__main__":
     # # ---------------------------------------------------------
     # print("Generating LAMa Flat Distribution Plots...")
     # for db in datasets:
-    #     plot_lama_flat_distributions(BASE_DIR, db, OUTPUT_DIR)
+    #     plot_lama_flat_distributions(BASE_DIR, db, OUTPUT_DIR, grid=DEFAULT_GRID)
 
     # # ---------------------------------------------------------
     # # LAMa TV-noise Histograms (15x15, 100% queries): one row per dataset, one column per TV distance

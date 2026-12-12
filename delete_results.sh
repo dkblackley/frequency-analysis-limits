@@ -9,7 +9,7 @@
 #
 #   -n NAME   dataset(s): drink spitz busstop cali highway shopparis ... (repeat, or space/comma list);
 #             all = those six
-#   -d DIST   distribution(s): uniform gaussian beta; all = those three
+#   -d DIST   distribution(s): uniform gaussian beta flat; all = uniform gaussian beta
 #   -p PROB   query fraction(s): 0.2 or 20% (same thing). A plain 1 means p1 (the perfect, noiseless run).
 #             all = every sampled fraction found (p < 1, any value, e.g. also 0.03); never p1, never noise
 #   -g GRID   grid (default 50x50_pad10)
@@ -51,7 +51,7 @@ fi
 [[ " ${DISTS[*]} " == *" all "* ]] && DISTS=(uniform gaussian beta)
 ALLP=""; [[ " ${PROBS[*]} " == *" all "* ]] && ALLP=1
 for d in "${DISTS[@]}"; do
-    [[ $d =~ ^(uniform|gaussian|beta)$ ]] || { echo "unknown distribution: $d"; exit 1; }
+    [[ $d =~ ^(uniform|gaussian|beta|flat)$ ]] || { echo "unknown distribution: $d"; exit 1; }
 done
 
 # 20% -> 0.2, 0.20 -> 0.2, 1 -> 1 (Rust f64 Display, as in the file names)

@@ -450,6 +450,58 @@ impl<'a> QueryDistribution<'a> {
         (weight_pair, sampler, weights, total_weight, dom_to_weight)
     }
 
+    /// Bijective index for a 1D interval `[lo, hi]` with `0 <= lo <= hi < size`,
+    /// in `0 .. size * (size + 1) / 2`.
+    #[inline]
+    pub fn interval_tri_index(lo: usize, hi: usize, size: usize) -> usize {
+        debug_assert!(lo <= hi && hi < size);
+        lo * size - lo.saturating_sub(1) * lo / 2 + (hi - lo)
+    }
+
+    /// Compute per-dimension sizes, row-major interval strides, and total number of valid
+    /// hyperrectangles on `[low, high]`.
+    pub fn mbq_layout(low: &[Value], high: &[Value]) -> (Vec<usize>, Vec<usize>, usize) {
+        let dims = low.len();
+        let sizes: Vec<usize> = (0..dims).map(|d| (high[d] - low[d] + 1) as usize).collect();
+        let mut strides = vec![1usize; dims];
+        for d in (0..dims.saturating_sub(1)).rev() {
+            let n_next = sizes[d + 1] * (sizes[d + 1] + 1) / 2;
+            strides[d] = strides[d + 1] * n_next;
+        }
+        let total = if dims == 0 {
+            0
+        } else {
+            strides[0] * (sizes[0] * (sizes[0] + 1) / 2)
+        };
+        (sizes, strides, total)
+    }
+
+    /// Dense bijective index of a valid hyperrectangle `(lo, hi)` in `0..total_queries`.
+    #[inline]
+    pub fn mbq_flat_index(
+        lo: &[Value],
+        hi: &[Value],
+        low: &[Value],
+        sizes: &[usize],
+        strides: &[usize],
+    ) -> usize {
+        let mut idx = 0usize;
+        for d in 0..sizes.len() {
+            let a = (lo[d] - low[d]) as usize;
+            let b = (hi[d] - low[d]) as usize;
+            idx += Self::interval_tri_index(a, b, sizes[d]) * strides[d];
+        }
+        idx
+    }
+
+    /// Exact flat query distribution (Algorithm 2): starts from Uniform (weight 1.0 per query)
+    /// and iterates semi-perimeter `d` from `largest_l1` down to `0`, raising every query of
+    /// semi-perimeter `d` so all queries with equal semi-perimeter have the same cumulative
+    /// enclosing weight `smx`.
+    ///
+    /// Computed in a single `O(|Q| * 2^(2*dims))` pass via inclusion-exclusion on the finalized
+    /// enclosing weights of strictly larger queries (exact match to repeated prefix sums, using
+    /// ~100 MB and <1 s on 70x70 instead of hours and >50 GB).
     pub fn new_flat(
         pairs: &[DomPair],
         encrypted_db: &'a Box<dyn Searchable + Sync + 'static>,
@@ -460,167 +512,116 @@ impl<'a> QueryDistribution<'a> {
         f64,
         FxHashMap<DomPair, f64>,
     ) {
-        debug!("Making internal QD for flatten");
-        let old_qd = Self::new(Vec::from(pairs), encrypted_db, DistributionType::Uniform);
-        let mut mapping = old_qd.dom_pair_to_known_raw_weight;
-        let mut total_weight = old_qd.total_weight;
-
-        // as per algorithm 2: Start at the largest possible query and work back. THis updates
-        // the old QD as we go and works over every pair, so time might be n^2
         let (low_pair, high_pair) = encrypted_db.get_dom_pair();
-        let all_recs = encrypted_db.do_search(&low_pair, &high_pair);
-        let largest_l1 = taxicab_distance(&low_pair, &high_pair);
-
-        fn taxicab_distance(v1: &[i64], v2: &[i64]) -> u64 {
-            v1.iter().zip(v2.iter()).map(|(a, b)| a.abs_diff(*b)).sum()
-        }
-
-        debug!("About to start big loop...");
-        // make a 'dummy hashmap'. Index is just the distance 'd' and we get: the two records,
-        // as a tuple, and the mbq that covers them.
-        let mut distance_groups: Vec<Vec<((Value, Value), DomPair)>> =
-            vec![Vec::new(); largest_l1 as usize + 1];
-
-        let domain_iter = low_pair
-            .iter()
-            .zip(high_pair.iter())
-            .map(|(&low, &high)| low..=high)
-            .multi_cartesian_product();
-
-        let all_possible_coords: Vec<Vec<i64>> = domain_iter.collect();
-
-        // 2. Iterate over the entire domain, not just the DB records
-        for outer in &all_possible_coords {
-            for inner in &all_possible_coords {
-                let taxicab = taxicab_distance(outer, inner);
-                let query = get_mbq(&[outer.clone(), inner.clone()]);
-
-                // You will need to flatten these coordinates if your distance_groups
-                // expects the 1D Value representation
-                let flat_outer = flatten_nd(outer, &high_pair, &low_pair);
-                let flat_inner = flatten_nd(inner, &high_pair, &low_pair);
-
-                distance_groups[taxicab as usize].push(((flat_outer, flat_inner), query));
-            }
-        }
-
         let dims = low_pair.len();
+        let (sizes, strides, total_q) = Self::mbq_layout(&low_pair, &high_pair);
+        assert_eq!(
+            total_q,
+            pairs.len(),
+            "new_flat expects pairs to cover all {total_q} valid queries on [{low_pair:?}, {high_pair:?}]"
+        );
 
-        let mut sorted_by_low_pairs = vec![pairs.to_vec(); dims];
-        let mut sorted_by_high_pairs = vec![pairs.to_vec(); dims];
+        let largest_l1: usize = sizes.iter().map(|&s| s - 1).sum();
+        debug!(
+            "Building flat distribution on {:?} ({} queries, max L1 = {}) via single-pass inclusion-exclusion",
+            sizes, total_q, largest_l1
+        );
 
-        for dim in 0..dims {
-            sorted_by_low_pairs[dim].sort_unstable_by_key(|p| p.0[dim]);
-            sorted_by_high_pairs[dim].sort_unstable_by(|a, b| b.1[dim].cmp(&a.1[dim]));
+        // Group pair indices by semi-perimeter d = sum_k (hi[k] - lo[k]) and cache flat indices.
+        let mut by_dist: Vec<Vec<usize>> = vec![Vec::new(); largest_l1 + 1];
+        let mut flat_idx_of_pair: Vec<usize> = Vec::with_capacity(pairs.len());
+        for (pi, p) in pairs.iter().enumerate() {
+            let mut d = 0usize;
+            let mut fidx = 0usize;
+            for k in 0..dims {
+                let a = (p.0[k] - low_pair[k]) as usize;
+                let b = (p.1[k] - low_pair[k]) as usize;
+                d += b - a;
+                fidx += Self::interval_tri_index(a, b, sizes[k]) * strides[k];
+            }
+            by_dist[d].push(pi);
+            flat_idx_of_pair.push(fidx);
         }
 
-        let pb = ProgressBar::new(largest_l1 + 1);
+        // encl[fidx]: finalized cumulative enclosing weight for all queries with semi-perimeter > d
+        let mut encl = vec![0.0f64; total_q];
+        let mut flat_weights = vec![1.0f64; total_q];
+        let mut total_weight = pairs.len() as f64;
+        let num_masks = 1usize << (2 * dims);
 
+        let pb = ProgressBar::new((largest_l1 + 1) as u64);
         for d in (0..=largest_l1).rev() {
-            let cumul_weight_mapping = Self::precompute_cumulative_results(
-                &sorted_by_low_pairs,
-                &sorted_by_high_pairs,
-                &mapping,
-                &low_pair,
-                &high_pair,
-                total_weight,
-                true,
-            );
+            let group = &by_dist[d];
+            if group.is_empty() {
+                pb.inc(1);
+                continue;
+            }
 
-            let initial_tmx = encrypted_db.get_dom_pair();
-
-            // If there are no pairs with this distance, just skip to the next 'd'
-            let pairs_for_d: &Vec<((Value, Value), DomPair)> = {
-                match distance_groups.get(d as usize) {
-                    Some(pairs) => pairs,
-                    None => {
-                        warn!(
-                            "Skipped all items of l1 distance {d}, Are you using a sparse dataset?"
-                        );
-                        pb.inc(1);
-                        continue;
-                    }
-                }
-            };
-
-            let (equi_dist_pairs, unique_queries, max_weight, tmx) = pairs_for_d
+            // Compute initial cumulative enclosing weight (1.0 + strict enclosing sum) in parallel.
+            let cumuls: Vec<(usize, f64)> = group
                 .par_iter()
-                .map(|(original_pair, query)| {
-                    let cand_prob_val = cumul_weight_mapping.get(query).unwrap() / total_weight;
-
-                    // Wrap the single query in a HashSet so it matches the reduce type!
-                    let mut unique_set = HashSet::new();
-                    unique_set.insert(query.clone());
-
-                    // Return: (Vec, HashSet, f64, DomPair)
-                    (
-                        vec![*original_pair],
-                        unique_set,
-                        cand_prob_val,
-                        query.clone(),
-                    )
-                })
-                .reduce(
-                    || (Vec::new(), HashSet::new(), -1.0, initial_tmx.clone()),
-                    |mut a, mut b| {
-                        a.0.extend(b.0);
-                        a.1.extend(b.1.into_iter()); // Combine the HashSets properly
-                        if b.2 > a.2 {
-                            a.2 = b.2;
-                            a.3 = b.3;
+                .map(|&pi| {
+                    let p = &pairs[pi];
+                    let fidx = flat_idx_of_pair[pi];
+                    let mut strict = 0.0f64;
+                    'masks: for mask in 1..num_masks {
+                        let mut nidx = 0usize;
+                        for k in 0..dims {
+                            let mut a = (p.0[k] - low_pair[k]) as usize;
+                            let mut b = (p.1[k] - low_pair[k]) as usize;
+                            if (mask >> (2 * k)) & 1 == 1 {
+                                if a == 0 {
+                                    continue 'masks;
+                                }
+                                a -= 1;
+                            }
+                            if (mask >> (2 * k + 1)) & 1 == 1 {
+                                if b + 1 >= sizes[k] {
+                                    continue 'masks;
+                                }
+                                b += 1;
+                            }
+                            nidx += Self::interval_tri_index(a, b, sizes[k]) * strides[k];
                         }
-                        a
-                    },
-                );
+                        if mask.count_ones() & 1 == 1 {
+                            strict += encl[nidx];
+                        } else {
+                            strict -= encl[nidx];
+                        }
+                    }
+                    (fidx, 1.0 + strict)
+                })
+                .collect();
 
-            // As per line 3 - the sum of weights covering tmx
-            let smx = cumul_weight_mapping.get(&tmx).unwrap();
+            let smx = cumuls
+                .iter()
+                .map(|&(_, c)| c)
+                .fold(f64::NEG_INFINITY, f64::max);
 
-            for mbq in unique_queries.iter() {
-                let st = cumul_weight_mapping.get(mbq).unwrap();
-                let old_weight = mapping.get(&mbq).unwrap();
-                mapping.insert(mbq.clone(), old_weight.clone() + (smx - st));
-                total_weight += smx - st;
+            for (fidx, c) in cumuls {
+                let delta = smx - c;
+                flat_weights[fidx] = 1.0 + delta;
+                encl[fidx] = smx;
+                total_weight += delta;
             }
             pb.inc(1);
         }
-
         pb.finish_with_message("Done");
 
-        debug!("Finished calculating weights");
-
-        let weights: Vec<f64> = pairs
+        let weights: Vec<f64> = flat_idx_of_pair.iter().map(|&fidx| flat_weights[fidx]).collect();
+        let mapping: FxHashMap<DomPair, f64> = pairs
             .iter()
-            .map(|p| *mapping.get(p).expect("Pair missing from mapping!"))
+            .zip(weights.iter())
+            .map(|(p, &w)| (p.clone(), w))
             .collect();
-        let final_total_weight: f64 = mapping.values().sum();
-        const EPSILON: f64 = 1e-9; // Tolerance for floating point comparison
 
-        debug!("Flat distribution made");
-        let final_weight_dom_pairs: Vec<(f64, DomPair)> =
-            mapping.clone().into_iter().map(|(d, w)| (w, d)).collect();
-        let sampler_res = WeightedIndex::new(&weights);
-        let sampler;
-        match sampler_res {
-            Ok(int_sampler) => {
-                debug!("Finished creating WeightedIndex sampler");
-                sampler = int_sampler
-            }
-            Err(e) => {
-                error!("Failed to create WeightedIndex sampler: {}", e);
-                error!("Degubg: Total weight: {total_weight}, Weights: {weights:?}");
-                panic!("Failed to create WeightedIndex sampler");
-            }
-        }
+        let sampler = WeightedIndex::new(&weights).unwrap_or_else(|e| {
+            error!("Failed to create WeightedIndex sampler: {}", e);
+            panic!("Failed to create WeightedIndex sampler");
+        });
 
-        // 4. Return the tuple matching the expected signature
-        (
-            final_weight_dom_pairs,
-            sampler,
-            weights,
-            total_weight,
-            mapping,
-        )
+        debug!("Flat distribution made (total_weight = {total_weight})");
+        (Vec::new(), sampler, weights, total_weight, mapping)
     }
 
     fn make_vec_to_prob_map(pairs: Vec<DomPair>, weights: Vec<f64>) -> FxHashMap<DomPair, f64> {
@@ -697,3 +698,132 @@ fn test_exact_probability_matching_uniform() {
         "Observed probabilities did not match Expected probabilities!"
     );
 }
+
+#[test]
+fn test_flat_distribution_equalizes_by_l1_distance() {
+    for (dim, side) in [(2usize, 5usize), (3usize, 3usize)] {
+        let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(dim, side, 35));
+        let all_pairs = Selector::get_dom_pairs(&db);
+        let qd = QueryDistribution::new(all_pairs.clone(), &db, DistributionType::Flat);
+
+        // 1. Every query weight must be >= 1.0 (started at 1.0 and only increased)
+        for p in &all_pairs {
+            assert!(qd.dom_pair_to_known_raw_weight[p] >= 1.0 - 1e-12);
+        }
+
+        // 2. All queries with the same semi-perimeter d must have identical cumulative enclosing prob
+        let mut by_d: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        for p in &all_pairs {
+            let d: i64 = p.0.iter().zip(p.1.iter()).map(|(a, b)| b - a).sum();
+            by_d.entry(d).or_default().push(qd.cumulative_prob_lookup(p));
+        }
+        let mut prev_prob = f64::INFINITY;
+        for (d, probs) in &by_d {
+            let first = probs[0];
+            for &pr in probs {
+                assert!(
+                    (pr - first).abs() < 1e-10,
+                    "dim {dim} side {side} d={d}: non-equal enclosing probs {first} vs {pr}"
+                );
+            }
+            assert!(first < prev_prob, "enclosing prob should strictly decrease with d={d}");
+            prev_prob = first;
+        }
+    }
+}
+
+/// Verify that the single-pass inclusion-exclusion `new_flat` produces the EXACT same raw query
+/// weights, total weight, and cumulative enclosing probabilities as the original Algorithm 2
+/// `new_flat` implementation (repeated `precompute_cumulative_results` per L1 distance).
+#[test]
+fn test_new_flat_matches_legacy_algorithm_exactly() {
+    for (dim, side) in [(2usize, 4usize), (2, 5), (2, 8), (2, 10), (3, 3), (3, 4)] {
+        let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(dim, side, 35));
+        let all_pairs = Selector::get_dom_pairs(&db);
+        let (low_pair, high_pair) = db.get_dom_pair();
+
+        // Run the new single-pass flat distribution
+        let new_qd = QueryDistribution::new(all_pairs.clone(), &db, DistributionType::Flat);
+
+        // Run the legacy Algorithm 2 loop verbatim
+        let mut legacy_mapping: FxHashMap<DomPair, f64> =
+            all_pairs.iter().map(|p| (p.clone(), 1.0)).collect();
+        let mut legacy_total: f64 = all_pairs.len() as f64;
+        let largest_l1: i64 = low_pair.iter().zip(&high_pair).map(|(a, b)| b - a).sum();
+
+        let mut by_d: Vec<Vec<DomPair>> = vec![Vec::new(); largest_l1 as usize + 1];
+        for p in &all_pairs {
+            let d: i64 = p.0.iter().zip(&p.1).map(|(a, b)| b - a).sum();
+            by_d[d as usize].push(p.clone());
+        }
+        let mut sorted_by_low = vec![all_pairs.clone(); dim];
+        let mut sorted_by_high = vec![all_pairs.clone(); dim];
+        for k in 0..dim {
+            sorted_by_low[k].sort_unstable_by_key(|p| p.0[k]);
+            sorted_by_high[k].sort_unstable_by(|a, b| b.1[k].cmp(&a.1[k]));
+        }
+        for d in (0..=largest_l1 as usize).rev() {
+            let cumul = QueryDistribution::precompute_cumulative_results(
+                &sorted_by_low,
+                &sorted_by_high,
+                &legacy_mapping,
+                &low_pair,
+                &high_pair,
+                legacy_total,
+                true,
+            );
+            let smx = by_d[d]
+                .iter()
+                .map(|q| cumul[q])
+                .fold(f64::NEG_INFINITY, f64::max);
+            for q in &by_d[d] {
+                let st = cumul[q];
+                let old_w = legacy_mapping[q];
+                legacy_mapping.insert(q.clone(), old_w + (smx - st));
+                legacy_total += smx - st;
+            }
+        }
+        let legacy_cumul_probs = QueryDistribution::precompute_cumulative_results(
+            &sorted_by_low,
+            &sorted_by_high,
+            &legacy_mapping,
+            &low_pair,
+            &high_pair,
+            legacy_total,
+            false,
+        );
+
+        assert!(
+            (new_qd.total_weight - legacy_total).abs() <= 1e-6,
+            "dim {dim} side {side}: total_weight differs: new={} vs legacy={}",
+            new_qd.total_weight,
+            legacy_total
+        );
+        let mut max_w_diff = 0.0f64;
+        let mut max_p_diff = 0.0f64;
+        for p in &all_pairs {
+            let w_diff = (new_qd.dom_pair_to_known_raw_weight[p] - legacy_mapping[p]).abs();
+            let p_diff = (new_qd.cumulative_prob_lookup(p) - legacy_cumul_probs[p]).abs();
+            max_w_diff = max_w_diff.max(w_diff);
+            max_p_diff = max_p_diff.max(p_diff);
+            assert!(
+                w_diff <= 1e-6,
+                "dim {dim} side {side} pair {p:?}: weight mismatch new={} vs legacy={}",
+                new_qd.dom_pair_to_known_raw_weight[p],
+                legacy_mapping[p]
+            );
+            assert!(
+                p_diff <= 1e-12,
+                "dim {dim} side {side} pair {p:?}: prob mismatch new={} vs legacy={}",
+                new_qd.cumulative_prob_lookup(p),
+                legacy_cumul_probs[p]
+            );
+        }
+        println!(
+            "dim={dim} side={side} ({} queries): exact match! max_weight_diff={max_w_diff:.3e}, max_prob_diff={max_p_diff:.3e}",
+            all_pairs.len()
+        );
+    }
+}
+
+

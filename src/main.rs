@@ -125,6 +125,13 @@ pub struct Args {
     /// run_me.sh resubmits. run_me.sh passes it for 2D runs; high-dim runs still write inconsistent output
     #[arg(long)]
     require_consistent: bool,
+
+    /// Perfect setting (--query-percent 1.0): optional cap on total enumerated databases (0 = unlimited).
+    /// When set, root placements are deterministically shuffled and sampled evenly across roots so
+    /// huge reconstruction spaces (e.g. sparse datasets under flat queries) stay bounded in disk/time
+    /// while smaller exact spaces are still enumerated completely.
+    #[arg(long, default_value = "0")]
+    max_solutions: usize,
 }
 
 /// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
@@ -306,6 +313,7 @@ fn main() {
                     symmetry_pick: !args.no_symmetry_pick,
                     symmetry_secs: args.symmetry_secs,
                     require_consistent: args.require_consistent,
+                    max_solutions: args.max_solutions,
                 },
             );
             match outcome {

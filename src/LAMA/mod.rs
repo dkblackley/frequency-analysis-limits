@@ -78,11 +78,14 @@ pub struct SampledSearch {
     /// AttackOutcome::Inconsistent (--require-consistent; run_me.sh passes it for 2D runs only).
     /// Default off: the restarts' best databases are written, flagged output_is_consistent = false.
     pub require_consistent: bool,
+    /// Perfect setting (--query-percent 1.0): optional cap on total enumerated databases (0 = unlimited).
+    /// When set, root placements are deterministically shuffled and sampled evenly across roots.
+    pub max_solutions: usize,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0 }
     }
 }
 
@@ -284,6 +287,13 @@ pub fn lama_attack(
         info!("--lazy-pairs: t = 2 pair constraints are checked on demand (no pair tables built)");
         translator.set_lazy_pairs(true);
     }
+    if perfect && sampled_search.max_solutions > 0 {
+        info!(
+            "--max-solutions {}: capping perfect-setting enumeration (fairly sampled across root placements)",
+            sampled_search.max_solutions
+        );
+        translator.set_max_solutions(Some(sampled_search.max_solutions));
+    }
 
     let query_dist_ref = &selector.query_distribution;
     let attacker_dist_ref = attacker_dist.as_ref().unwrap_or(query_dist_ref);
@@ -453,7 +463,23 @@ pub fn lama_attack(
             let start_t = Instant::now();
             info!("Recursively computing frequencies for {i} tuples");
 
-            translator.process_t_greater_than_1(i, &universe, &validate_candidate);
+            if sampled_search.lazy_pairs && i == 2 && translator.estimated_pair_bits() > 500_000_000 {
+                let est_mb = translator.estimated_pair_bits() / 8 / 1_000_000;
+                info!(
+                    "PairBits would require ~{est_mb} MB; using DirectPairOracle (on-the-fly MBQ lookup, no bitset)"
+                );
+                translator.process_t2_direct_lazy(
+                    &low_pair,
+                    &high_pair,
+                    &coords,
+                    &query_dist_ref.mbq_to_cumulative_prob,
+                    &attacker_dist_ref.mbq_to_cumulative_prob,
+                    active_eps,
+                    &validate_candidate,
+                );
+            } else {
+                translator.process_t_greater_than_1(i, &universe, &validate_candidate);
+            }
 
             let end_t = Instant::now();
             debug!(
@@ -700,15 +726,41 @@ fn save_reconstruction_data(
     unique_name: &str,
     loaded_db: &Box<dyn Searchable + Sync>,
 ) {
-    let data: Vec<Vec<ReconstructionDataPoint>> = into_recon_data(responses, loaded_db);
+    use serde::ser::{SerializeSeq, Serializer};
 
     fs::create_dir_all(file_path).unwrap();
 
-    // Create the file and wrap it in a BufWriter for better performance
+    // Stream one database at a time so huge outputs (e.g. 1,000,000 DBs) use O(n) RAM
+    // instead of materializing all Vec<Vec<ReconstructionDataPoint>> in memory at once.
+    // Produces byte-for-byte identical JSON to serde_json::to_writer_pretty(&into_recon_data(...)).
     let file = File::create(format!("{file_path}/{unique_name}_reconstruction.json")).unwrap();
-    let writer = BufWriter::new(file);
+    let writer = BufWriter::with_capacity(1 << 20, file);
+    let mut ser = serde_json::Serializer::pretty(writer);
 
-    serde_json::to_writer_pretty(writer, &data).unwrap();
+    let entries: Vec<(Vec<f64>, &Vec<i64>)> = responses
+        .iter()
+        .map(|(&encrypted_true, encrypted_recons)| {
+            (loaded_db.decrypt_point_f64(&encrypted_true), encrypted_recons)
+        })
+        .collect();
+    let num_dbs = entries.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+
+    let mut seq = ser.serialize_seq(Some(num_dbs)).unwrap();
+    let mut db_buf: Vec<ReconstructionDataPoint> = Vec::with_capacity(entries.len());
+    for i in 0..num_dbs {
+        db_buf.clear();
+        for (true_vec, encrypted_recons) in &entries {
+            if let Some(&encrypted_recon) = encrypted_recons.get(i) {
+                db_buf.push(ReconstructionDataPoint {
+                    true_points: true_vec.clone(),
+                    reconstructed_points: loaded_db.decrypt_point_f64(&encrypted_recon),
+                    unscaled_points: None,
+                });
+            }
+        }
+        seq.serialize_element(&db_buf).unwrap();
+    }
+    seq.end().unwrap();
 }
 
 

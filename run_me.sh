@@ -18,6 +18,10 @@
 #   NOISE=only NOISE_PROBS=0.3 bash run_me.sh      # REALISTIC noise sweep: 30% of the queries sampled from
 #                                     # the noisy distribution, the attacker does not know the noise
 #                                     # (eps = VC bound only), pair LNS like the normal sampled runs
+#   PROBS=1 DISTS="gaussian uniform flat" MAX_SOLUTIONS=1000000 bash run_me.sh
+#                                     # perfect setting (p = 1.0, --lazy-pairs, single run straight into
+#                                     # <grid>/, no LNS / no _run1..4); MAX_SOLUTIONS caps huge spaces
+#                                     # (spitz flat) fairly across roots while rigid datasets stay exact
 #
 # Noise configs use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
@@ -88,6 +92,10 @@ NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt; OOM doubles it (bigmem pas
 NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt; TIMEOUT doubles it
 NOISE_CPUS="${NOISE_CPUS:-32}"
 read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-1}"   # 1: perfect (attacker knows the noise bound); <1: sampled, noise unknown
+PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks ~5-6 GB on 50x50_pad10)
+PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
+PERFECT_CPUS="${PERFECT_CPUS:-16}"
+MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.0) cap (0 = unlimited)
 
 # ---------------------------------------------------------------- resources
 # Measured: Spitz 50x50_pad10 (70x70, 6.18M queries) peaks at 5.9 GB, nearly all of it the query
@@ -155,6 +163,11 @@ configs() {
     for n in "${names[@]}"; do
         for d in "${DISTS_ARR[@]}"; do
             for p in "${PROBS_ARR[@]}"; do
+                p=$(rust_float "$p")
+                if [[ "$p" == 1 ]]; then
+                    echo "${n}_${d}_p1@${GRID_2D} $n ${GRID_2D} 2 $d 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
+                    continue
+                fi
                 if (( RUNS == 1 )); then
                     echo "${n}_${d}_p${p}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
                     continue
@@ -212,11 +225,11 @@ result_file() { echo "$DB_ROOT/$3/$2/limits/results_$(run_tag "$2" "$5" "$6" "${
 recon_file() { echo "$DB_ROOT/$3/$2/limits/$(run_tag "$2" "$5" "$6" "${7:-0}")_reconstruction.json"; }
 # none: no result from the pair-LNS code | inconsistent: no fully consistent database (rerun, overwrite)
 # | done: consistent (with however many databases it found)
-# Perfect noise configs (prob 1, no "lns" field): done as soon as the results file exists. Sampled
-# noise configs (prob < 1) are pair-LNS results like any other.
+# Perfect configs (prob 1, noiseless or noisy, no "lns" field): done as soon as the results file exists.
+# Sampled configs (prob < 1, with or without noise) are pair-LNS results (done once consistent).
 result_state() {
     local f; f=$(result_file "$@")
-    if awk -v z="${7:-0}" -v p="$6" 'BEGIN { exit !(z + 0 > 0 && p + 0 >= 1) }'; then
+    if awk -v p="$6" 'BEGIN { exit !(p + 0 >= 1) }'; then
         [[ -f "$f" ]] && echo done || echo none
         return
     fi
@@ -449,18 +462,23 @@ main() {
         [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
         local pad=0
         [[ "$dim" == 2 ]] && pad=$PADDING_2D
-        local args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs"
-        # 2D: never write an inconsistent output (rerun the pipeline / exit 3 instead); high-dim still writes
-        [[ "$dim" == 2 ]] && args+=" --require-consistent"
-        # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
-        [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
-        # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
-        if [[ "$noise" != 0 && "$prob" != 1 ]]; then
-            args+=" --dist-noise $noise"
-        # perfect noise: all queries, exact frequencies, no LNS; enumeration has no deadline
-        elif [[ "$noise" != 0 ]]; then
-            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent 1.0 --dist-noise $noise --lazy-pairs"
-            lns_h="no deadline, exhaustive enumeration"
+        local is_perfect=0
+        awk -v p="$prob" 'BEGIN { exit !(p + 0 >= 1) }' && is_perfect=1
+        local args
+        if (( is_perfect )); then
+            # perfect setting (noiseless or noisy): all queries, exact frequencies, no LNS
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent 1.0 --lazy-pairs"
+            [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
+            (( MAX_SOLUTIONS > 0 )) && args+=" --max-solutions $MAX_SOLUTIONS"
+            lns_h="perfect enumeration$( (( MAX_SOLUTIONS > 0 )) && echo ", max $MAX_SOLUTIONS DBs" )"
+        else
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs"
+            # 2D: never write an inconsistent output (rerun the pipeline / exit 3 instead); high-dim still writes
+            [[ "$dim" == 2 ]] && args+=" --require-consistent"
+            # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
+            [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
+            # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
+            [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
         fi
 
         # keep results of the old (pre pair-LNS) code next to the new ones
@@ -472,7 +490,7 @@ main() {
             cp -n "$(recon_file "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")" "$old/" 2>/dev/null
         fi
 
-        local desc="${mem}G ${cpus}cpu ${time}h $part (LNS ${lns_h}$([[ $noise == 0 || $prob != 1 ]] && echo h))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
+        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
         if [[ -n "${DRY_RUN:-}" ]]; then
             status_lines+=("WOULD    $key  $desc")
             [[ -n "$bkey" ]] && run_busy[$bkey]=1

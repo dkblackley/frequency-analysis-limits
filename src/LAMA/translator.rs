@@ -87,6 +87,22 @@ impl Translator {
         self.lazy_pairs = on;
     }
 
+    /// Perfect setting: optional cap on total enumerated databases (`None` = unlimited).
+    pub fn set_max_solutions(&mut self, cap: Option<usize>) {
+        self.proto_model.max_solutions = cap;
+    }
+
+    /// Total candidate-pair bits `PairBits` would allocate at t = 2 (`sum_{i < j} |C_i| * |C_j|`).
+    pub fn estimated_pair_bits(&self) -> u128 {
+        let Some(t1) = self.t_assignment_archive.get(&1) else {
+            return 0;
+        };
+        let lens: Vec<u128> = t1.values().map(|v| v.len() as u128).collect();
+        let sum: u128 = lens.iter().sum();
+        let sum_sq: u128 = lens.iter().map(|&x| x * x).sum();
+        (sum * sum - sum_sq) / 2
+    }
+
     fn get_trunc_amount(largest_val: &i64, max_t: &usize) -> Vec<i64> {
         let mut trunc_amount = Vec::new();
 
@@ -799,7 +815,9 @@ impl Translator {
         info!("Setting up mini-model, {} constraints were added", 2 * built.rows);
 
         let mut mini_model = self.proto_model.clone();
-        mini_model.lazy_pairs = Some(std::sync::Arc::new(built.bits));
+        mini_model.lazy_pairs = Some(std::sync::Arc::new(
+            crate::LAMA::lazy_pairs::LazyPairOracle::Bits(built.bits),
+        ));
         mini_model.validate(&self.var_index_map);
         let response = mini_model.solve(self.upper, false);
         if response.is_none() {
@@ -827,6 +845,95 @@ impl Translator {
             return Some(HashMap::new());
         }
         self.finish_global_round(1, built.enc_tuples, solutions, built.rows, validate_candidate)
+    }
+
+    /// Perfect setting, t = 2: on-the-fly `DirectPairOracle` without building `PairBits`.
+    /// Used when `PairBits` would be huge (e.g. `flat` on 70x70 where every record has 4,900
+    /// t = 1 candidates). Enforces the exact same constraint `|obs(i, j) - exp(mbq(a, b))| <= eps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_t2_direct_lazy<V>(
+        &mut self,
+        low: &[i64],
+        high: &[i64],
+        value_coords: &[Vec<i64>],
+        obs_prob_map: &rustc_hash::FxHashMap<crate::DomPair, f64>,
+        exp_prob_map: &rustc_hash::FxHashMap<crate::DomPair, f64>,
+        active_eps: f64,
+        validate_candidate: &V,
+    ) where
+        V: Fn(&[i64], &[i64]) -> (bool, f64) + Sync + Send,
+    {
+        let t1_assignments = self
+            .t_assignment_archive
+            .get(&1)
+            .expect("Missing t=1 cache!")
+            .clone();
+
+        let n = self.proto_model.num_vars;
+        let mut enc_of_var = vec![0i64; n];
+        for (idx, enc) in self.var_index_map.values() {
+            enc_of_var[*idx as usize] = *enc;
+        }
+        let mut cands = vec![Vec::new(); n];
+        for (enc_tuple, assigns) in &t1_assignments {
+            let idx = self.var_index_map[&self.enc_id_to_intvar[&enc_tuple[0]]].0 as usize;
+            let mut c: Vec<i64> = assigns.iter().map(|a| a[0]).collect();
+            c.sort_unstable();
+            c.dedup();
+            cands[idx] = c;
+        }
+
+        let (oracle, enc_tuples) = crate::LAMA::lazy_pairs::DirectPairOracle::build(
+            &enc_of_var,
+            &cands,
+            low,
+            high,
+            value_coords,
+            obs_prob_map,
+            exp_prob_map,
+            active_eps,
+        );
+        // Mark records whose true assignment is consistent with the direct oracle (debug bookkeeping).
+        for i in 0..n {
+            let ei = enc_of_var[i];
+            if cands[i].binary_search(&ei).is_ok() {
+                self.found_map.insert(ei, (true, 0.0));
+            }
+        }
+        if enc_tuples.is_empty() {
+            panic!("Direct lazy pair oracle found no constrained pairs!");
+        }
+
+        let mut mini_model = self.proto_model.clone();
+        mini_model.lazy_pairs = Some(std::sync::Arc::new(
+            crate::LAMA::lazy_pairs::LazyPairOracle::Direct(oracle),
+        ));
+        mini_model.validate(&self.var_index_map);
+        let response = mini_model.solve(self.upper, false);
+        drop(mini_model);
+        let solutions = response.expect("Direct lazy pair solver returned Infeasible");
+
+        if self.max_t == 2 {
+            debug!("Finished direct lazy mini-solve with {} possible reconstructions", solutions.len());
+            info!(
+                "Direct lazy pair round is the last round (t = 2): {} databases are the output, \
+                 skipping the table rebuild and the final solve",
+                solutions.len()
+            );
+            self.metadata.recons_per_t.insert(2, solutions.len());
+            self.metadata.constraints_per_t.insert(2, enc_tuples.len());
+            self.last_solutions = Some(solutions);
+            self.final_from_lazy = true;
+            self.do_debug();
+            self.reset_debug();
+            self.t_assignment_archive.insert(2, HashMap::new());
+            return;
+        }
+
+        let updated = self
+            .finish_global_round(1, enc_tuples, solutions, 0, validate_candidate)
+            .expect("Failed finishing direct lazy round");
+        self.t_assignment_archive.insert(2, updated);
     }
 
     pub fn process_t_greater_than_1<V>(

@@ -3,9 +3,12 @@ use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use log::{debug, info, warn};
 use pumpkin_solver::conflict_resolvers::resolvers::ResolutionResolver;
+use pumpkin_solver::core::branching::branchers::independent_variable_value_brancher::IndependentVariableValueBrancher;
+use pumpkin_solver::core::branching::value_selection::InDomainMin;
+use pumpkin_solver::core::branching::Brancher;
 use pumpkin_solver::core::results::solution_iterator::IteratedSolution;
 use pumpkin_solver::core::results::ProblemSolution;
-use pumpkin_solver::core::termination::Indefinite;
+use pumpkin_solver::core::termination::TerminationCondition;
 use pumpkin_solver::{all_different, equals, table, Solver as PumpkinSolver};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -23,9 +26,11 @@ use pumpkin_solver::core::predicates::Predicate;
 use pumpkin_solver::core::results::SatisfactionResultUnderAssumptions;
 use pumpkin_solver::core::termination::TimeBudget;
 use pumpkin_solver::core::variables::{DomainId, TransformableVariable};
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -55,9 +60,12 @@ pub struct CpModel {
     pub table_constraints: Vec<TableConstraint>,
     run_id: String,
     pub limit: Option<usize>,
-    /// Perfect setting, t = 2: the pair constraints as bits + one propagator instead of
-    /// table_constraints (see lazy_pairs.rs). None everywhere else.
-    pub lazy_pairs: Option<std::sync::Arc<crate::LAMA::lazy_pairs::PairBits>>,
+    /// Perfect setting: optional cap on total enumerated databases (`None` = unlimited).
+    /// Kept separate from `limit` (which activates the legacy sampled LNS path).
+    pub max_solutions: Option<usize>,
+    /// Perfect setting, t = 2: the pair constraints as bits or direct oracle + one propagator
+    /// instead of table_constraints (see lazy_pairs.rs). None everywhere else.
+    pub lazy_pairs: Option<std::sync::Arc<crate::LAMA::lazy_pairs::LazyPairOracle>>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +157,31 @@ impl CpModel {
         debug!("Value for optimal cost was: {}!!", optimal_cost);
     }
 
+    /// Extract per-variable sorted unary domains from `table_constraints` with `vars.len() == 1`.
+    /// `None` for a variable means no unary table constrained it (so its domain is `0..=largest_val`).
+    fn unary_domains(&self, largest_val: i32) -> Vec<Option<Vec<i32>>> {
+        let mut doms: Vec<Option<Vec<i32>>> = vec![None; self.num_vars];
+        for tc in &self.table_constraints {
+            if tc.vars.len() != 1 {
+                continue;
+            }
+            let v = tc.vars[0];
+            let mut vals: Vec<i32> = tc
+                .values
+                .iter()
+                .map(|row| row[0] as i32)
+                .filter(|&x| x >= 0 && x <= largest_val)
+                .collect();
+            vals.sort_unstable();
+            vals.dedup();
+            match &mut doms[v] {
+                None => doms[v] = Some(vals),
+                Some(existing) => existing.retain(|x| vals.binary_search(x).is_ok()),
+            }
+        }
+        doms
+    }
+
     /// Mirrors the CP-SAT solve_with_parameters logic
     /// Replaces the Python Subprocess with a pure Rust native parallel solver
     pub fn solve(&self, largest_val: i64, get_one: bool) -> Option<Vec<Vec<i64>>> {
@@ -158,31 +191,143 @@ impl CpModel {
             return if best.is_empty() { None } else { Some(best) };
         }
 
-
         let largest_val_i32 = largest_val as i32;
+        let unary_doms = self.unary_domains(largest_val_i32);
 
         let all_solutions = if get_one {
             // Single thread, break on first result
-            Self::solve_partition(self, largest_val_i32, None, true)
+            Self::solve_partition(self, largest_val_i32, &unary_doms, None, true, None, None, 0).0
         } else {
-            // Split the search space across 64 cores by partitioning the root variable
-            let root_domain: Vec<i32> = (0..=largest_val_i32).collect();
+            // Partition across var 0's unary domain (skipping impossible root values up front).
+            let mut root_domain: Vec<i32> = if self.num_vars > 0 {
+                match &unary_doms[0] {
+                    Some(d) => d.clone(),
+                    None => (0..=largest_val_i32).collect(),
+                }
+            } else {
+                vec![0]
+            };
 
-            let pb = ProgressBar::new(root_domain.len() as u64);
-            pb.set_style(
-                ProgressStyle::default_bar()
-                    .template("[{elapsed_precise}] {bar:40.cyan/blue} {percent}% {msg} (ETA: {eta_precise})")
-                    .unwrap()
-            );
+            if let Some(cap) = self.max_solutions.filter(|&c| c > 0) {
+                // Fair sampling across root placements: shuffle root values deterministically,
+                // then cap each root at `per_root_cap` (>= 9 so rigid datasets with <= 8
+                // solutions per root stay 100% exact without needing Pass 2). If Pass 1 finishes
+                // below `cap` and some roots were capped, Pass 2 resumes only those capped roots.
+                let mut rng = StdRng::seed_from_u64(42);
+                root_domain.shuffle(&mut rng);
+                let per_root_cap = (cap / root_domain.len().max(1)).max(9);
+                let global_found = AtomicUsize::new(0);
 
-            let sols: Vec<Vec<i64>> = root_domain
-                .into_par_iter()
-                .progress_with(pb) // Attach the progress bar here
-                .flat_map(|fixed_val| {
-                    Self::solve_partition(self, largest_val_i32, Some(fixed_val), false)
-                })
-                .collect();
-            sols
+                let pb = ProgressBar::new(root_domain.len() as u64);
+                pb.set_style(
+                    ProgressStyle::default_bar()
+                        .template("[{elapsed_precise}] {bar:40.cyan/blue} {percent}% {msg} (ETA: {eta_precise})")
+                        .unwrap(),
+                );
+
+                let pass1: Vec<(i32, Vec<Vec<i64>>, bool)> = root_domain
+                    .into_par_iter()
+                    .progress_with(pb)
+                    .map(|fixed_val| {
+                        let (s, capped) = Self::solve_partition(
+                            self,
+                            largest_val_i32,
+                            &unary_doms,
+                            Some(fixed_val),
+                            false,
+                            Some(per_root_cap),
+                            Some((cap, &global_found)),
+                            0,
+                        );
+                        (fixed_val, s, capped)
+                    })
+                    .collect();
+
+                let mut sols = Vec::new();
+                let mut capped_roots = Vec::new();
+                let mut roots_with_sols = 0usize;
+                for (fv, s, capped) in pass1 {
+                    if !s.is_empty() {
+                        roots_with_sols += 1;
+                    }
+                    sols.extend(s);
+                    if capped {
+                        capped_roots.push(fv);
+                    }
+                }
+                if sols.len() > cap {
+                    sols.truncate(cap);
+                }
+
+                // Pass 2+: if still under `cap` and some roots had more than `per_root_cap` solutions,
+                // keep drawing evenly from those capped roots until `cap` or exhaustion.
+                let mut skip_so_far = per_root_cap;
+                while sols.len() < cap && !capped_roots.is_empty() {
+                    let remaining = cap - sols.len();
+                    let round_cap = ((remaining + capped_roots.len() - 1) / capped_roots.len()).max(1);
+                    let round_found = AtomicUsize::new(sols.len());
+                    let pass_res: Vec<(i32, Vec<Vec<i64>>, bool)> = capped_roots
+                        .into_par_iter()
+                        .map(|fixed_val| {
+                            let (s, capped) = Self::solve_partition(
+                                self,
+                                largest_val_i32,
+                                &unary_doms,
+                                Some(fixed_val),
+                                false,
+                                Some(round_cap),
+                                Some((cap, &round_found)),
+                                skip_so_far,
+                            );
+                            (fixed_val, s, capped)
+                        })
+                        .collect();
+                    let mut next_capped = Vec::new();
+                    for (fv, s, capped) in pass_res {
+                        sols.extend(s);
+                        if capped {
+                            next_capped.push(fv);
+                        }
+                    }
+                    if sols.len() > cap {
+                        sols.truncate(cap);
+                    }
+                    skip_so_far += round_cap;
+                    capped_roots = next_capped;
+                }
+
+                if sols.len() >= cap {
+                    info!(
+                        "Stopped at --max-solutions cap ({cap} DBs, sampled across {roots_with_sols} shuffled root placements, per-root Pass-1 quota {per_root_cap})"
+                    );
+                }
+                sols
+            } else {
+                let pb = ProgressBar::new(root_domain.len() as u64);
+                pb.set_style(
+                    ProgressStyle::default_bar()
+                        .template("[{elapsed_precise}] {bar:40.cyan/blue} {percent}% {msg} (ETA: {eta_precise})")
+                        .unwrap(),
+                );
+
+                root_domain
+                    .into_par_iter()
+                    .progress_with(pb)
+                    .flat_map(|fixed_val| {
+                        Self::solve_partition(
+                            self,
+                            largest_val_i32,
+                            &unary_doms,
+                            Some(fixed_val),
+                            false,
+                            None,
+                            None,
+                            0,
+                        )
+                        .0
+                    })
+                    .collect()
+            }
         };
 
         if all_solutions.is_empty() {
@@ -193,50 +338,171 @@ impl CpModel {
     }
 
     /// Internal function to build and solve a localized Pumpkin instance in memory.
+    /// Returns `(solutions, hit_per_root_cap)`.
+    #[allow(clippy::too_many_arguments)]
     fn solve_partition(
         model: &CpModel,
         largest_val: i32,
+        unary_doms: &[Option<Vec<i32>>],
         fixed_val_for_var_0: Option<i32>,
         get_one: bool,
-    ) -> Vec<Vec<i64>> {
-        let mut solver = PumpkinSolver::default();
-
-        // 1. Initialize variables (0..=largest_val)
-        let mut solver_vars = Vec::with_capacity(model.num_vars);
-        for _ in 0..model.num_vars {
-            solver_vars.push(solver.new_bounded_integer(0, largest_val));
-        }
-
-        // 2. Lock root variable for parallel space partitioning
-        if let Some(fixed_val) = fixed_val_for_var_0 {
-            if model.num_vars > 0 {
-                let tag = solver.new_constraint_tag();
-                solver.add_constraint(
-                    equals(vec![solver_vars[0]], fixed_val, tag)
-                ).post();
+        per_root_cap: Option<usize>,
+        global_cap: Option<(usize, &AtomicUsize)>,
+        skip_first: usize,
+    ) -> (Vec<Vec<i64>>, bool) {
+        if let Some((cap, counter)) = global_cap {
+            if counter.load(Ordering::Relaxed) >= cap {
+                return (Vec::new(), false);
             }
         }
 
-        // 3. AllDifferent global constraint
-        if model.all_different && model.num_vars > 0 {
-            let tag = solver.new_constraint_tag();
-            solver.add_constraint(all_different(solver_vars.clone(), tag)).post();
+        // Fast pure-Rust domain filtering & root unit propagation when lazy_pairs + fixed root
+        // are active: avoids constructing Pumpkin at all for infeasible roots, and shrinks every
+        // variable's initial sparse domain from e.g. 4,900 cells down to ~50-150 cells.
+        let mut pre_doms: Option<Vec<Vec<i32>>> = None;
+        if let (Some(fixed_val), Some(oracle)) = (fixed_val_for_var_0, &model.lazy_pairs) {
+            if model.num_vars > 0 {
+                if let Some(d0) = &unary_doms[0] {
+                    if d0.binary_search(&fixed_val).is_err() {
+                        return (Vec::new(), false);
+                    }
+                }
+                let n = model.num_vars;
+                let mut doms: Vec<Vec<i32>> = Vec::with_capacity(n);
+                doms.push(vec![fixed_val]);
+
+                let ia0 = oracle.cand_index(0, fixed_val);
+                let mut prop_queue: Vec<usize> = Vec::new();
+                let mut queued = vec![false; n];
+                queued[0] = true;
+
+                for j in 1..n {
+                    let constrained = oracle.is_constrained(0, j);
+                    let dj: Vec<i32> = match &unary_doms[j] {
+                        Some(src) => src
+                            .iter()
+                            .copied()
+                            .filter(|&b| {
+                                (!model.all_different || b != fixed_val)
+                                    && (!constrained || oracle.allows_val_with_ia(0, fixed_val, ia0, j, b))
+                            })
+                            .collect(),
+                        None => (0..=largest_val)
+                            .filter(|&b| {
+                                (!model.all_different || b != fixed_val)
+                                    && (!constrained || oracle.allows_val_with_ia(0, fixed_val, ia0, j, b))
+                            })
+                            .collect(),
+                    };
+                    if dj.is_empty() {
+                        return (Vec::new(), false);
+                    }
+                    if dj.len() == 1 {
+                        prop_queue.push(j);
+                        queued[j] = true;
+                    }
+                    doms.push(dj);
+                }
+
+                // Pure-Rust singleton propagation until fixpoint so Pumpkin starts with tight
+                // root domains (and obviously infeasible roots return before constructing a solver).
+                while let Some(u) = prop_queue.pop() {
+                    let vu = doms[u][0];
+                    let ia_u = oracle.cand_index(u, vu);
+                    for v in 0..n {
+                        if v == u {
+                            continue;
+                        }
+                        let constrained = oracle.is_constrained(u, v);
+                        if !constrained && !model.all_different {
+                            continue;
+                        }
+                        doms[v].retain(|&bv| {
+                            (!model.all_different || bv != vu)
+                                && (!constrained || oracle.allows_val_with_ia(u, vu, ia_u, v, bv))
+                        });
+                        if doms[v].is_empty() {
+                            return (Vec::new(), false);
+                        }
+                        if doms[v].len() == 1 && !queued[v] {
+                            queued[v] = true;
+                            prop_queue.push(v);
+                        }
+                    }
+                }
+
+                pre_doms = Some(doms);
+            }
         }
 
-        // 4. Allowed Assignments (Table Constraints)
-        for tc in &model.table_constraints {
-            let vars: Vec<_> = tc.vars.iter().map(|&idx| solver_vars[idx]).collect();
+        let has_multi_tables = model.table_constraints.iter().any(|tc| tc.vars.len() > 1);
+        let use_compact_lazy = pre_doms.is_some() && !has_multi_tables && model.lazy_pairs.is_some();
 
-            // Cast values to i32 for Pumpkin, discarding the costs array entirely
-            let tuples: Vec<Vec<i32>> = tc.values.iter()
+        let mut solver = PumpkinSolver::default();
+
+        // 1. Initialize Pumpkin integer variables.
+        // When `use_compact_lazy` is true, each variable gets compact domain `0..d.len()-1`
+        // (mapped back to true grid values inside `LazyPairTable` and when reading solutions),
+        // shrinking Pumpkin's internal order-encoding literals by ~50-60x without changing the CSP.
+        let mut solver_vars = Vec::with_capacity(model.num_vars);
+        let compact_doms: Option<Vec<Vec<i32>>> = if use_compact_lazy {
+            let doms = pre_doms.unwrap();
+            for d in &doms {
+                solver_vars.push(solver.new_bounded_integer(0, (d.len() - 1) as i32));
+            }
+            Some(doms)
+        } else if let Some(doms) = pre_doms {
+            for d in doms {
+                solver_vars.push(solver.new_sparse_integer(d));
+            }
+            None
+        } else {
+            for v in 0..model.num_vars {
+                if v == 0 {
+                    if let Some(fv) = fixed_val_for_var_0 {
+                        if let Some(d0) = &unary_doms[0] {
+                            if d0.binary_search(&fv).is_err() {
+                                return (Vec::new(), false);
+                            }
+                        }
+                        solver_vars.push(solver.new_bounded_integer(fv, fv));
+                        continue;
+                    }
+                }
+                match &unary_doms[v] {
+                    Some(d) if d.is_empty() => return (Vec::new(), false),
+                    Some(d) => solver_vars.push(solver.new_sparse_integer(d.clone())),
+                    None => solver_vars.push(solver.new_bounded_integer(0, largest_val)),
+                }
+            }
+            None
+        };
+
+        // 2. AllDifferent global constraint (when compact domains are used, `LazyPairTable`
+        // enforces AllDifferent over the mapped true grid values directly).
+        if model.all_different && model.num_vars > 0 && compact_doms.is_none() {
+            let tag = solver.new_constraint_tag();
+            let _ = solver.add_constraint(all_different(solver_vars.clone(), tag)).post();
+        }
+
+        // 3. Multi-variable Allowed Assignments (Table Constraints); unary tables are already
+        // enforced via variable domains above.
+        for tc in &model.table_constraints {
+            if tc.vars.len() <= 1 {
+                continue;
+            }
+            let vars: Vec<_> = tc.vars.iter().map(|&idx| solver_vars[idx]).collect();
+            let tuples: Vec<Vec<i32>> = tc
+                .values
+                .iter()
                 .map(|t| t.iter().map(|&v| v as i32).collect())
                 .collect();
 
             let tag = solver.new_constraint_tag();
-            solver.add_constraint(table(vars, tuples, tag)).post();
+            let _ = solver.add_constraint(table(vars, tuples, tag)).post();
         }
 
-        // 4b. Pair constraints checked on demand (perfect setting, t = 2; see lazy_pairs.rs)
+        // 4. Pair constraints checked on demand inside Pumpkin (perfect setting, t = 2; see lazy_pairs.rs)
         if let Some(pairs) = &model.lazy_pairs {
             let tag = solver.new_constraint_tag();
             let _ = solver
@@ -244,44 +510,181 @@ impl CpModel {
                     vars: solver_vars.clone(),
                     pairs: pairs.clone(),
                     constraint_tag: tag,
+                    dom_maps: compact_doms.clone(),
+                    all_different: compact_doms.is_some() && model.all_different,
                 })
                 .post();
         }
 
-        // 5. Execute search using Pumpkin's native Iterator
-        let mut solutions = Vec::new();
-        let mut brancher = solver.default_brancher();
-        let mut termination = Indefinite;
-        let mut resolver = ResolutionResolver::default();
-
-        let mut solution_iterator = solver.get_solution_iterator(
-            &mut brancher,
-            &mut termination,
-            &mut resolver,
-        );
-
-        loop {
-            match solution_iterator.next_solution() {
-                IteratedSolution::Solution(solution, _, _, _) => {
-                    // Reconstruct the array of assigned values
-                    let current_assignment: Vec<i64> = solver_vars.iter()
-                        .map(|&v| solution.get_integer_value(v) as i64)
-                        .collect();
-
-                    solutions.push(current_assignment);
-
-                    if get_one || solutions.len() >= model.limit.unwrap_or(usize::MAX) {
-                        break;
-                    }
-                }
-                IteratedSolution::Finished | IteratedSolution::Unknown | IteratedSolution::Unsatisfiable => {
-                    break;
-                }
+        // 5. Execute search natively inside Pumpkin.
+        struct AtomicCapTermination<'a> {
+            cap: Option<(usize, &'a AtomicUsize)>,
+        }
+        impl TerminationCondition for AtomicCapTermination<'_> {
+            fn should_stop(&mut self) -> bool {
+                self.cap
+                    .is_some_and(|(cap, counter)| counter.load(Ordering::Relaxed) >= cap)
             }
         }
 
-        solutions
+        #[allow(clippy::too_many_arguments)]
+        fn enumerate_with_brancher<B: Brancher>(
+            solver: &mut PumpkinSolver,
+            brancher: &mut B,
+            solver_vars: &[DomainId],
+            compact_doms: Option<&[Vec<i32>]>,
+            model_limit: Option<usize>,
+            get_one: bool,
+            per_root_cap: Option<usize>,
+            global_cap: Option<(usize, &AtomicUsize)>,
+            skip_first: usize,
+        ) -> (Vec<Vec<i64>>, bool) {
+            let mut solutions = Vec::new();
+            let mut skipped = 0usize;
+            let mut hit_per_root_cap = false;
+            let mut termination = AtomicCapTermination { cap: global_cap };
+            let mut resolver = ResolutionResolver::default();
+
+            let mut solution_iterator =
+                solver.get_solution_iterator(brancher, &mut termination, &mut resolver);
+
+            loop {
+                if let Some((cap, counter)) = global_cap {
+                    if counter.load(Ordering::Relaxed) >= cap {
+                        break;
+                    }
+                }
+                match solution_iterator.next_solution() {
+                    IteratedSolution::Solution(solution, _, _, _) => {
+                        if skipped < skip_first {
+                            skipped += 1;
+                            continue;
+                        }
+                        let current_assignment: Vec<i64> = match compact_doms {
+                            Some(doms) => solver_vars
+                                .iter()
+                                .enumerate()
+                                .map(|(v, &sv)| doms[v][solution.get_integer_value(sv) as usize] as i64)
+                                .collect(),
+                            None => solver_vars
+                                .iter()
+                                .map(|&sv| solution.get_integer_value(sv) as i64)
+                                .collect(),
+                        };
+
+                        if let Some((cap, counter)) = global_cap {
+                            let prev = counter.fetch_add(1, Ordering::Relaxed);
+                            if prev >= cap {
+                                break;
+                            }
+                            solutions.push(current_assignment);
+                            if prev + 1 >= cap {
+                                break;
+                            }
+                        } else {
+                            solutions.push(current_assignment);
+                        }
+                        if get_one || solutions.len() >= model_limit.unwrap_or(usize::MAX) {
+                            break;
+                        }
+                        if let Some(prc) = per_root_cap {
+                            if solutions.len() >= prc {
+                                hit_per_root_cap = true;
+                                break;
+                            }
+                        }
+                    }
+                    IteratedSolution::Finished
+                    | IteratedSolution::Unknown
+                    | IteratedSolution::Unsatisfiable => {
+                        break;
+                    }
+                }
+            }
+            (solutions, hit_per_root_cap)
+        }
+
+        if model.lazy_pairs.is_some() && !solver_vars.is_empty() {
+            /// Hole-aware FirstFail (MRV) `VariableSelector` for Pumpkin: picks the unfixed
+            /// variable with the fewest remaining values (counting actual values via `contains`,
+            /// not just `ub - lb`), early-stopping once a domain of size 2 is found.
+            #[derive(Debug)]
+            struct ExactFirstFail {
+                vars: Vec<DomainId>,
+            }
+            impl pumpkin_solver::core::branching::variable_selection::VariableSelector<DomainId>
+                for ExactFirstFail
+            {
+                fn select_variable(
+                    &mut self,
+                    context: &mut pumpkin_solver::core::branching::SelectionContext,
+                ) -> Option<DomainId> {
+                    let mut best_var: Option<DomainId> = None;
+                    let mut best_count = i32::MAX;
+                    for &v in &self.vars {
+                        let lb = context.lower_bound(v);
+                        let ub = context.upper_bound(v);
+                        if lb == ub {
+                            continue;
+                        }
+                        let mut count = 0;
+                        for val in lb..=ub {
+                            if context.contains(v, val) {
+                                count += 1;
+                                if count >= best_count {
+                                    break;
+                                }
+                            }
+                        }
+                        if count < best_count {
+                            best_count = count;
+                            best_var = Some(v);
+                            if best_count <= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    best_var
+                }
+
+                fn subscribe_to_events(
+                    &self,
+                ) -> Vec<pumpkin_solver::core::branching::BrancherEvent> {
+                    vec![]
+                }
+            }
+
+            let mut brancher = IndependentVariableValueBrancher::new(
+                ExactFirstFail { vars: solver_vars.clone() },
+                InDomainMin,
+            );
+            enumerate_with_brancher(
+                &mut solver,
+                &mut brancher,
+                &solver_vars,
+                compact_doms.as_deref(),
+                model.limit,
+                get_one,
+                per_root_cap,
+                global_cap,
+                skip_first,
+            )
+        } else {
+            let mut brancher = solver.default_brancher();
+            enumerate_with_brancher(
+                &mut solver,
+                &mut brancher,
+                &solver_vars,
+                compact_doms.as_deref(),
+                model.limit,
+                get_one,
+                per_root_cap,
+                global_cap,
+                skip_first,
+            )
+        }
     }
+
 
     /// Penalty for a t-tuple whose values fell outside epsilon (not a row in its table).
     pub const OUTSIDE_EPSILON: i64 = 10_000_000;

@@ -268,45 +268,146 @@ impl<'a> QueryDistribution<'a> {
             .collect()
     }
 
-    /// Mixes the distribution `p` (from `weights`) with a random one `q`:
-    /// p' = (1 - lambda) p + lambda q, with lambda = noise / TV(p, q), so TV(p, p') = noise.
-    /// Seeded, so the same `noise` always gives the same noisy distribution.
+    /// Perturbs `p` (from `weights`) to a valid distribution `p'` at exact total variation
+    /// distance `noise`:
+    /// - Queries are randomly split into a decreased set `S-` and an increased set `S+`.
+    /// - Decreases `dm[i] in [0, p[i]]` (for `i in S-`) receive randomish unequal shares
+    ///   proportional to `p[i] * u[i]` (water-filled if any hit `p[i]`) summing EXACTLY to `noise`.
+    /// - Increases `dp[j] > 0` (for `j in S+`) receive randomish unequal shares proportional to
+    ///   `p[j] * u[j]` summing EXACTLY to `noise`.
+    /// Thus `sum_{p' > p} (p' - p) == sum_{p' < p} (p - p') == TV(p, p') == noise` for any
+    /// `0 < noise < 1` and any base distribution, without biasing non-uniform distributions toward
+    /// uniform. Seeded (1337) in canonical sorted-pair order.
     fn add_noise(
         pairs: &[DomPair],
         weights: &[f64],
         total_weight: f64,
         noise: f64,
     ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
+        use rand::seq::SliceRandom;
+
+        let m = weights.len();
+        assert!(m >= 2, "add_noise requires at least 2 queries");
+        let p: Vec<f64> = weights.iter().map(|&w| w / total_weight).collect();
+
         let mut rng = StdRng::seed_from_u64(1337);
-        // Hand out the random weights in sorted-pair order: `pairs` comes from get_dom_pairs (par_bridge),
-        // whose order changes per run, so indexing by position would give a different Q every run.
-        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        // Canonical sorted-pair order so random draws are independent of get_dom_pairs' par_bridge order.
+        let mut order: Vec<usize> = (0..m).collect();
         order.sort_unstable_by(|&a, &b| pairs[a].cmp(&pairs[b]));
-        let mut random_weights = vec![0.0; weights.len()];
-        for idx in order {
-            random_weights[idx] = rng.gen::<f64>();
+
+        let mut neg_indices: Vec<usize> = Vec::with_capacity(m / 2 + 1);
+        let mut pos_indices: Vec<usize> = Vec::with_capacity(m / 2 + 1);
+        let mut rand_mult = vec![0.0f64; m];
+        let mut neg_mass = 0.0f64;
+
+        for &idx in &order {
+            // Strictly positive random weight in (0, 1] so every perturbed query gets a different share.
+            rand_mult[idx] = 1.0 - rng.gen::<f64>();
+            if rng.gen::<bool>() {
+                pos_indices.push(idx);
+            } else {
+                neg_indices.push(idx);
+                neg_mass += p[idx];
+            }
         }
-        let random_total: f64 = random_weights.iter().sum();
 
-        let tv_pq: f64 = weights
-            .iter()
-            .zip(random_weights.iter())
-            .map(|(w, r)| (w / total_weight - r / random_total).abs())
-            .sum::<f64>()
-            / 2.0;
-
-        let lambda = noise / tv_pq;
-        if lambda > 1.0 {
-            warn!("Noise {noise} is larger than TV(p, q) = {tv_pq}, using q as the distribution");
+        // Ensure S+ is non-empty and S- holds at least `noise` mass (needed only for large noise).
+        if pos_indices.is_empty() {
+            let moved = neg_indices.pop().unwrap();
+            neg_mass -= p[moved];
+            pos_indices.push(moved);
         }
-        let lambda = lambda.min(1.0);
-        info!("Adding noise: TV(p, q) = {tv_pq}, lambda = {lambda}, TV(p, p') = {}", lambda * tv_pq);
+        if neg_mass < noise && pos_indices.len() > 1 {
+            pos_indices.shuffle(&mut rng);
+            while neg_mass < noise && pos_indices.len() > 1 {
+                let moved = pos_indices.pop().unwrap();
+                neg_mass += p[moved];
+                neg_indices.push(moved);
+            }
+        }
 
-        let noisy_weights: Vec<f64> = weights
-            .iter()
-            .zip(random_weights.iter())
-            .map(|(w, r)| (1.0 - lambda) * (w / total_weight) + lambda * (r / random_total))
-            .collect();
+        let target = if noise > neg_mass {
+            warn!(
+                "Requested TV noise {noise} exceeds removable mass {neg_mass}; clamping TV to {neg_mass}"
+            );
+            neg_mass
+        } else {
+            noise
+        };
+
+        // 1. Negative side (S-): water-fill dm[i] in [0, p[i]] proportional to (p[i] - dm[i]) * u[i]
+        //    until sum_{i in S-} dm[i] == target.
+        let mut dm = vec![0.0f64; m];
+        let mut rem = target;
+        for _ in 0..64 {
+            if rem <= 1e-15 {
+                break;
+            }
+            let w_sum: f64 = neg_indices
+                .iter()
+                .map(|&i| (p[i] - dm[i]).max(0.0) * rand_mult[i])
+                .sum();
+            if w_sum <= 0.0 {
+                break;
+            }
+            let scale = rem / w_sum;
+            let mut allocated = 0.0f64;
+            for &i in &neg_indices {
+                let room = (p[i] - dm[i]).max(0.0);
+                if room <= 0.0 {
+                    continue;
+                }
+                let add = (room * rand_mult[i] * scale).min(room);
+                dm[i] += add;
+                allocated += add;
+            }
+            rem = target - neg_indices.iter().map(|&i| dm[i]).sum::<f64>();
+            if allocated <= 0.0 {
+                break;
+            }
+        }
+        let actual_neg: f64 = neg_indices.iter().map(|&i| dm[i]).sum();
+
+        // 2. Positive side (S+): assign dp[j] proportional to p[j] * u[j] (fallback u[j] if all p[j]==0)
+        //    summing exactly to actual_neg == target.
+        let mut w_pos_sum: f64 = pos_indices.iter().map(|&j| p[j] * rand_mult[j]).sum();
+        let use_p_weight = w_pos_sum > 0.0;
+        if !use_p_weight {
+            w_pos_sum = pos_indices.iter().map(|&j| rand_mult[j]).sum();
+        }
+
+        let mut noisy_weights = p.clone();
+        for &i in &neg_indices {
+            noisy_weights[i] = (p[i] - dm[i]).max(0.0);
+        }
+        for &j in &pos_indices {
+            let w = if use_p_weight {
+                p[j] * rand_mult[j]
+            } else {
+                rand_mult[j]
+            };
+            noisy_weights[j] = p[j] + actual_neg * (w / w_pos_sum);
+        }
+
+        let mut pos_diff = 0.0f64;
+        let mut neg_diff = 0.0f64;
+        let mut total_p = 0.0f64;
+        for i in 0..m {
+            let d = noisy_weights[i] - p[i];
+            if d > 0.0 {
+                pos_diff += d;
+            } else {
+                neg_diff -= d;
+            }
+            total_p += noisy_weights[i];
+        }
+        let actual_tv = 0.5 * (pos_diff + neg_diff);
+        info!(
+            "Adding noise (exact random mass-transfer): target TV = {noise}, actual TV = {actual_tv:.12}, \
+             +mass = {pos_diff:.12}, -mass = {neg_diff:.12}, sum(p') = {total_p:.12} (|S-|={}, |S+|={})",
+            neg_indices.len(),
+            pos_indices.len()
+        );
 
         let mut dom_to_weight = FxHashMap::default();
         for (pair, w) in pairs.iter().zip(noisy_weights.iter()) {
@@ -314,8 +415,8 @@ impl<'a> QueryDistribution<'a> {
         }
         let sampler = WeightedIndex::new(&noisy_weights).expect("Failed to create WeightedIndex");
 
-        // The noisy weights are already normalised
-        (sampler, noisy_weights, 1.0, dom_to_weight)
+        // The noisy weights are already normalised (sum == 1.0)
+        (sampler, noisy_weights, total_p, dom_to_weight)
     }
 
     fn new_uniform_internal(
@@ -825,5 +926,72 @@ fn test_new_flat_matches_legacy_algorithm_exactly() {
         );
     }
 }
+
+#[test]
+fn test_add_noise_exact_tv_and_randomish() {
+    let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(2, 5, 35));
+    let all_pairs = Selector::get_dom_pairs(&db);
+    for dist in [
+        DistributionType::Uniform,
+        DistributionType::Gaussian,
+        DistributionType::Beta,
+        DistributionType::Flat,
+    ] {
+        let clean = QueryDistribution::new(all_pairs.clone(), &db, dist.clone());
+        for &tv in &[0.005, 0.01, 0.03, 0.05, 0.4] {
+            let noisy = QueryDistribution::new_with_noise(all_pairs.clone(), &db, dist.clone(), tv);
+            let mut pos_sum = 0.0f64;
+            let mut neg_sum = 0.0f64;
+            let mut total_p = 0.0f64;
+            let mut abs_diffs = Vec::with_capacity(all_pairs.len());
+            for pair in &all_pairs {
+                let p = clean.dom_pair_to_known_raw_weight[pair] / clean.total_weight;
+                let q = noisy.dom_pair_to_known_raw_weight[pair] / noisy.total_weight;
+                assert!(q >= 0.0, "negative probability {q} for {dist} tv={tv}");
+                total_p += q;
+                let d = q - p;
+                if d > 0.0 {
+                    pos_sum += d;
+                } else {
+                    neg_sum -= d;
+                }
+                abs_diffs.push(d.abs());
+            }
+            let actual_tv = 0.5 * (pos_sum + neg_sum);
+            assert!(
+                (total_p - 1.0).abs() < 1e-11,
+                "{dist} tv={tv}: sum(p')={total_p} != 1"
+            );
+            assert!(
+                (pos_sum - tv).abs() < 1e-11,
+                "{dist} tv={tv}: +mass={pos_sum} != {tv}"
+            );
+            assert!(
+                (neg_sum - tv).abs() < 1e-11,
+                "{dist} tv={tv}: -mass={neg_sum} != {tv}"
+            );
+            assert!(
+                (actual_tv - tv).abs() < 1e-11,
+                "{dist} tv={tv}: TV={actual_tv} != {tv}"
+            );
+            // Verify non-uniform ("randomish") assignment across queries
+            let min_d = abs_diffs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_d = abs_diffs.iter().copied().fold(0.0, f64::max);
+            assert!(
+                max_d > 2.0 * min_d + 1e-12,
+                "{dist} tv={tv}: diffs look uniform (min={min_d}, max={max_d})"
+            );
+            // Every enclosing cumulative probability must differ by at most TV
+            for pair in &all_pairs {
+                let err = (noisy.cumulative_prob_lookup(pair) - clean.cumulative_prob_lookup(pair)).abs();
+                assert!(
+                    err <= tv + 1e-11,
+                    "{dist} tv={tv}: enclosing err {err} > tv"
+                );
+            }
+        }
+    }
+}
+
 
 

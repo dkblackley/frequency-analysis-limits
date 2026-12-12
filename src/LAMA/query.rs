@@ -268,45 +268,146 @@ impl<'a> QueryDistribution<'a> {
             .collect()
     }
 
-    /// Mixes the distribution `p` (from `weights`) with a random one `q`:
-    /// p' = (1 - lambda) p + lambda q, with lambda = noise / TV(p, q), so TV(p, p') = noise.
-    /// Seeded, so the same `noise` always gives the same noisy distribution.
+    /// Perturbs `p` (from `weights`) to a valid distribution `p'` at exact total variation
+    /// distance `noise`:
+    /// - Queries are randomly split into a decreased set `S-` and an increased set `S+`.
+    /// - Decreases `dm[i] in [0, p[i]]` (for `i in S-`) receive randomish unequal shares
+    ///   proportional to `p[i] * u[i]` (water-filled if any hit `p[i]`) summing EXACTLY to `noise`.
+    /// - Increases `dp[j] > 0` (for `j in S+`) receive randomish unequal shares proportional to
+    ///   `p[j] * u[j]` summing EXACTLY to `noise`.
+    /// Thus `sum_{p' > p} (p' - p) == sum_{p' < p} (p - p') == TV(p, p') == noise` for any
+    /// `0 < noise < 1` and any base distribution, without biasing non-uniform distributions toward
+    /// uniform. Seeded (1337) in canonical sorted-pair order.
     fn add_noise(
         pairs: &[DomPair],
         weights: &[f64],
         total_weight: f64,
         noise: f64,
     ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
+        use rand::seq::SliceRandom;
+
+        let m = weights.len();
+        assert!(m >= 2, "add_noise requires at least 2 queries");
+        let p: Vec<f64> = weights.iter().map(|&w| w / total_weight).collect();
+
         let mut rng = StdRng::seed_from_u64(1337);
-        // Hand out the random weights in sorted-pair order: `pairs` comes from get_dom_pairs (par_bridge),
-        // whose order changes per run, so indexing by position would give a different Q every run.
-        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        // Canonical sorted-pair order so random draws are independent of get_dom_pairs' par_bridge order.
+        let mut order: Vec<usize> = (0..m).collect();
         order.sort_unstable_by(|&a, &b| pairs[a].cmp(&pairs[b]));
-        let mut random_weights = vec![0.0; weights.len()];
-        for idx in order {
-            random_weights[idx] = rng.gen::<f64>();
+
+        let mut neg_indices: Vec<usize> = Vec::with_capacity(m / 2 + 1);
+        let mut pos_indices: Vec<usize> = Vec::with_capacity(m / 2 + 1);
+        let mut rand_mult = vec![0.0f64; m];
+        let mut neg_mass = 0.0f64;
+
+        for &idx in &order {
+            // Strictly positive random weight in (0, 1] so every perturbed query gets a different share.
+            rand_mult[idx] = 1.0 - rng.gen::<f64>();
+            if rng.gen::<bool>() {
+                pos_indices.push(idx);
+            } else {
+                neg_indices.push(idx);
+                neg_mass += p[idx];
+            }
         }
-        let random_total: f64 = random_weights.iter().sum();
 
-        let tv_pq: f64 = weights
-            .iter()
-            .zip(random_weights.iter())
-            .map(|(w, r)| (w / total_weight - r / random_total).abs())
-            .sum::<f64>()
-            / 2.0;
-
-        let lambda = noise / tv_pq;
-        if lambda > 1.0 {
-            warn!("Noise {noise} is larger than TV(p, q) = {tv_pq}, using q as the distribution");
+        // Ensure S+ is non-empty and S- holds at least `noise` mass (needed only for large noise).
+        if pos_indices.is_empty() {
+            let moved = neg_indices.pop().unwrap();
+            neg_mass -= p[moved];
+            pos_indices.push(moved);
         }
-        let lambda = lambda.min(1.0);
-        info!("Adding noise: TV(p, q) = {tv_pq}, lambda = {lambda}, TV(p, p') = {}", lambda * tv_pq);
+        if neg_mass < noise && pos_indices.len() > 1 {
+            pos_indices.shuffle(&mut rng);
+            while neg_mass < noise && pos_indices.len() > 1 {
+                let moved = pos_indices.pop().unwrap();
+                neg_mass += p[moved];
+                neg_indices.push(moved);
+            }
+        }
 
-        let noisy_weights: Vec<f64> = weights
-            .iter()
-            .zip(random_weights.iter())
-            .map(|(w, r)| (1.0 - lambda) * (w / total_weight) + lambda * (r / random_total))
-            .collect();
+        let target = if noise > neg_mass {
+            warn!(
+                "Requested TV noise {noise} exceeds removable mass {neg_mass}; clamping TV to {neg_mass}"
+            );
+            neg_mass
+        } else {
+            noise
+        };
+
+        // 1. Negative side (S-): water-fill dm[i] in [0, p[i]] proportional to (p[i] - dm[i]) * u[i]
+        //    until sum_{i in S-} dm[i] == target.
+        let mut dm = vec![0.0f64; m];
+        let mut rem = target;
+        for _ in 0..64 {
+            if rem <= 1e-15 {
+                break;
+            }
+            let w_sum: f64 = neg_indices
+                .iter()
+                .map(|&i| (p[i] - dm[i]).max(0.0) * rand_mult[i])
+                .sum();
+            if w_sum <= 0.0 {
+                break;
+            }
+            let scale = rem / w_sum;
+            let mut allocated = 0.0f64;
+            for &i in &neg_indices {
+                let room = (p[i] - dm[i]).max(0.0);
+                if room <= 0.0 {
+                    continue;
+                }
+                let add = (room * rand_mult[i] * scale).min(room);
+                dm[i] += add;
+                allocated += add;
+            }
+            rem = target - neg_indices.iter().map(|&i| dm[i]).sum::<f64>();
+            if allocated <= 0.0 {
+                break;
+            }
+        }
+        let actual_neg: f64 = neg_indices.iter().map(|&i| dm[i]).sum();
+
+        // 2. Positive side (S+): assign dp[j] proportional to p[j] * u[j] (fallback u[j] if all p[j]==0)
+        //    summing exactly to actual_neg == target.
+        let mut w_pos_sum: f64 = pos_indices.iter().map(|&j| p[j] * rand_mult[j]).sum();
+        let use_p_weight = w_pos_sum > 0.0;
+        if !use_p_weight {
+            w_pos_sum = pos_indices.iter().map(|&j| rand_mult[j]).sum();
+        }
+
+        let mut noisy_weights = p.clone();
+        for &i in &neg_indices {
+            noisy_weights[i] = (p[i] - dm[i]).max(0.0);
+        }
+        for &j in &pos_indices {
+            let w = if use_p_weight {
+                p[j] * rand_mult[j]
+            } else {
+                rand_mult[j]
+            };
+            noisy_weights[j] = p[j] + actual_neg * (w / w_pos_sum);
+        }
+
+        let mut pos_diff = 0.0f64;
+        let mut neg_diff = 0.0f64;
+        let mut total_p = 0.0f64;
+        for i in 0..m {
+            let d = noisy_weights[i] - p[i];
+            if d > 0.0 {
+                pos_diff += d;
+            } else {
+                neg_diff -= d;
+            }
+            total_p += noisy_weights[i];
+        }
+        let actual_tv = 0.5 * (pos_diff + neg_diff);
+        info!(
+            "Adding noise (exact random mass-transfer): target TV = {noise}, actual TV = {actual_tv:.12}, \
+             +mass = {pos_diff:.12}, -mass = {neg_diff:.12}, sum(p') = {total_p:.12} (|S-|={}, |S+|={})",
+            neg_indices.len(),
+            pos_indices.len()
+        );
 
         let mut dom_to_weight = FxHashMap::default();
         for (pair, w) in pairs.iter().zip(noisy_weights.iter()) {
@@ -314,8 +415,8 @@ impl<'a> QueryDistribution<'a> {
         }
         let sampler = WeightedIndex::new(&noisy_weights).expect("Failed to create WeightedIndex");
 
-        // The noisy weights are already normalised
-        (sampler, noisy_weights, 1.0, dom_to_weight)
+        // The noisy weights are already normalised (sum == 1.0)
+        (sampler, noisy_weights, total_p, dom_to_weight)
     }
 
     fn new_uniform_internal(
@@ -450,6 +551,58 @@ impl<'a> QueryDistribution<'a> {
         (weight_pair, sampler, weights, total_weight, dom_to_weight)
     }
 
+    /// Bijective index for a 1D interval `[lo, hi]` with `0 <= lo <= hi < size`,
+    /// in `0 .. size * (size + 1) / 2`.
+    #[inline]
+    pub fn interval_tri_index(lo: usize, hi: usize, size: usize) -> usize {
+        debug_assert!(lo <= hi && hi < size);
+        lo * size - lo.saturating_sub(1) * lo / 2 + (hi - lo)
+    }
+
+    /// Compute per-dimension sizes, row-major interval strides, and total number of valid
+    /// hyperrectangles on `[low, high]`.
+    pub fn mbq_layout(low: &[Value], high: &[Value]) -> (Vec<usize>, Vec<usize>, usize) {
+        let dims = low.len();
+        let sizes: Vec<usize> = (0..dims).map(|d| (high[d] - low[d] + 1) as usize).collect();
+        let mut strides = vec![1usize; dims];
+        for d in (0..dims.saturating_sub(1)).rev() {
+            let n_next = sizes[d + 1] * (sizes[d + 1] + 1) / 2;
+            strides[d] = strides[d + 1] * n_next;
+        }
+        let total = if dims == 0 {
+            0
+        } else {
+            strides[0] * (sizes[0] * (sizes[0] + 1) / 2)
+        };
+        (sizes, strides, total)
+    }
+
+    /// Dense bijective index of a valid hyperrectangle `(lo, hi)` in `0..total_queries`.
+    #[inline]
+    pub fn mbq_flat_index(
+        lo: &[Value],
+        hi: &[Value],
+        low: &[Value],
+        sizes: &[usize],
+        strides: &[usize],
+    ) -> usize {
+        let mut idx = 0usize;
+        for d in 0..sizes.len() {
+            let a = (lo[d] - low[d]) as usize;
+            let b = (hi[d] - low[d]) as usize;
+            idx += Self::interval_tri_index(a, b, sizes[d]) * strides[d];
+        }
+        idx
+    }
+
+    /// Exact flat query distribution (Algorithm 2): starts from Uniform (weight 1.0 per query)
+    /// and iterates semi-perimeter `d` from `largest_l1` down to `0`, raising every query of
+    /// semi-perimeter `d` so all queries with equal semi-perimeter have the same cumulative
+    /// enclosing weight `smx`.
+    ///
+    /// Computed in a single `O(|Q| * 2^(2*dims))` pass via inclusion-exclusion on the finalized
+    /// enclosing weights of strictly larger queries (exact match to repeated prefix sums, using
+    /// ~100 MB and <1 s on 70x70 instead of hours and >50 GB).
     pub fn new_flat(
         pairs: &[DomPair],
         encrypted_db: &'a Box<dyn Searchable + Sync + 'static>,
@@ -460,167 +613,116 @@ impl<'a> QueryDistribution<'a> {
         f64,
         FxHashMap<DomPair, f64>,
     ) {
-        debug!("Making internal QD for flatten");
-        let old_qd = Self::new(Vec::from(pairs), encrypted_db, DistributionType::Uniform);
-        let mut mapping = old_qd.dom_pair_to_known_raw_weight;
-        let mut total_weight = old_qd.total_weight;
-
-        // as per algorithm 2: Start at the largest possible query and work back. THis updates
-        // the old QD as we go and works over every pair, so time might be n^2
         let (low_pair, high_pair) = encrypted_db.get_dom_pair();
-        let all_recs = encrypted_db.do_search(&low_pair, &high_pair);
-        let largest_l1 = taxicab_distance(&low_pair, &high_pair);
-
-        fn taxicab_distance(v1: &[i64], v2: &[i64]) -> u64 {
-            v1.iter().zip(v2.iter()).map(|(a, b)| a.abs_diff(*b)).sum()
-        }
-
-        debug!("About to start big loop...");
-        // make a 'dummy hashmap'. Index is just the distance 'd' and we get: the two records,
-        // as a tuple, and the mbq that covers them.
-        let mut distance_groups: Vec<Vec<((Value, Value), DomPair)>> =
-            vec![Vec::new(); largest_l1 as usize + 1];
-
-        let domain_iter = low_pair
-            .iter()
-            .zip(high_pair.iter())
-            .map(|(&low, &high)| low..=high)
-            .multi_cartesian_product();
-
-        let all_possible_coords: Vec<Vec<i64>> = domain_iter.collect();
-
-        // 2. Iterate over the entire domain, not just the DB records
-        for outer in &all_possible_coords {
-            for inner in &all_possible_coords {
-                let taxicab = taxicab_distance(outer, inner);
-                let query = get_mbq(&[outer.clone(), inner.clone()]);
-
-                // You will need to flatten these coordinates if your distance_groups
-                // expects the 1D Value representation
-                let flat_outer = flatten_nd(outer, &high_pair, &low_pair);
-                let flat_inner = flatten_nd(inner, &high_pair, &low_pair);
-
-                distance_groups[taxicab as usize].push(((flat_outer, flat_inner), query));
-            }
-        }
-
         let dims = low_pair.len();
+        let (sizes, strides, total_q) = Self::mbq_layout(&low_pair, &high_pair);
+        assert_eq!(
+            total_q,
+            pairs.len(),
+            "new_flat expects pairs to cover all {total_q} valid queries on [{low_pair:?}, {high_pair:?}]"
+        );
 
-        let mut sorted_by_low_pairs = vec![pairs.to_vec(); dims];
-        let mut sorted_by_high_pairs = vec![pairs.to_vec(); dims];
+        let largest_l1: usize = sizes.iter().map(|&s| s - 1).sum();
+        debug!(
+            "Building flat distribution on {:?} ({} queries, max L1 = {}) via single-pass inclusion-exclusion",
+            sizes, total_q, largest_l1
+        );
 
-        for dim in 0..dims {
-            sorted_by_low_pairs[dim].sort_unstable_by_key(|p| p.0[dim]);
-            sorted_by_high_pairs[dim].sort_unstable_by(|a, b| b.1[dim].cmp(&a.1[dim]));
+        // Group pair indices by semi-perimeter d = sum_k (hi[k] - lo[k]) and cache flat indices.
+        let mut by_dist: Vec<Vec<usize>> = vec![Vec::new(); largest_l1 + 1];
+        let mut flat_idx_of_pair: Vec<usize> = Vec::with_capacity(pairs.len());
+        for (pi, p) in pairs.iter().enumerate() {
+            let mut d = 0usize;
+            let mut fidx = 0usize;
+            for k in 0..dims {
+                let a = (p.0[k] - low_pair[k]) as usize;
+                let b = (p.1[k] - low_pair[k]) as usize;
+                d += b - a;
+                fidx += Self::interval_tri_index(a, b, sizes[k]) * strides[k];
+            }
+            by_dist[d].push(pi);
+            flat_idx_of_pair.push(fidx);
         }
 
-        let pb = ProgressBar::new(largest_l1 + 1);
+        // encl[fidx]: finalized cumulative enclosing weight for all queries with semi-perimeter > d
+        let mut encl = vec![0.0f64; total_q];
+        let mut flat_weights = vec![1.0f64; total_q];
+        let mut total_weight = pairs.len() as f64;
+        let num_masks = 1usize << (2 * dims);
 
+        let pb = ProgressBar::new((largest_l1 + 1) as u64);
         for d in (0..=largest_l1).rev() {
-            let cumul_weight_mapping = Self::precompute_cumulative_results(
-                &sorted_by_low_pairs,
-                &sorted_by_high_pairs,
-                &mapping,
-                &low_pair,
-                &high_pair,
-                total_weight,
-                true,
-            );
+            let group = &by_dist[d];
+            if group.is_empty() {
+                pb.inc(1);
+                continue;
+            }
 
-            let initial_tmx = encrypted_db.get_dom_pair();
-
-            // If there are no pairs with this distance, just skip to the next 'd'
-            let pairs_for_d: &Vec<((Value, Value), DomPair)> = {
-                match distance_groups.get(d as usize) {
-                    Some(pairs) => pairs,
-                    None => {
-                        warn!(
-                            "Skipped all items of l1 distance {d}, Are you using a sparse dataset?"
-                        );
-                        pb.inc(1);
-                        continue;
-                    }
-                }
-            };
-
-            let (equi_dist_pairs, unique_queries, max_weight, tmx) = pairs_for_d
+            // Compute initial cumulative enclosing weight (1.0 + strict enclosing sum) in parallel.
+            let cumuls: Vec<(usize, f64)> = group
                 .par_iter()
-                .map(|(original_pair, query)| {
-                    let cand_prob_val = cumul_weight_mapping.get(query).unwrap() / total_weight;
-
-                    // Wrap the single query in a HashSet so it matches the reduce type!
-                    let mut unique_set = HashSet::new();
-                    unique_set.insert(query.clone());
-
-                    // Return: (Vec, HashSet, f64, DomPair)
-                    (
-                        vec![*original_pair],
-                        unique_set,
-                        cand_prob_val,
-                        query.clone(),
-                    )
-                })
-                .reduce(
-                    || (Vec::new(), HashSet::new(), -1.0, initial_tmx.clone()),
-                    |mut a, mut b| {
-                        a.0.extend(b.0);
-                        a.1.extend(b.1.into_iter()); // Combine the HashSets properly
-                        if b.2 > a.2 {
-                            a.2 = b.2;
-                            a.3 = b.3;
+                .map(|&pi| {
+                    let p = &pairs[pi];
+                    let fidx = flat_idx_of_pair[pi];
+                    let mut strict = 0.0f64;
+                    'masks: for mask in 1..num_masks {
+                        let mut nidx = 0usize;
+                        for k in 0..dims {
+                            let mut a = (p.0[k] - low_pair[k]) as usize;
+                            let mut b = (p.1[k] - low_pair[k]) as usize;
+                            if (mask >> (2 * k)) & 1 == 1 {
+                                if a == 0 {
+                                    continue 'masks;
+                                }
+                                a -= 1;
+                            }
+                            if (mask >> (2 * k + 1)) & 1 == 1 {
+                                if b + 1 >= sizes[k] {
+                                    continue 'masks;
+                                }
+                                b += 1;
+                            }
+                            nidx += Self::interval_tri_index(a, b, sizes[k]) * strides[k];
                         }
-                        a
-                    },
-                );
+                        if mask.count_ones() & 1 == 1 {
+                            strict += encl[nidx];
+                        } else {
+                            strict -= encl[nidx];
+                        }
+                    }
+                    (fidx, 1.0 + strict)
+                })
+                .collect();
 
-            // As per line 3 - the sum of weights covering tmx
-            let smx = cumul_weight_mapping.get(&tmx).unwrap();
+            let smx = cumuls
+                .iter()
+                .map(|&(_, c)| c)
+                .fold(f64::NEG_INFINITY, f64::max);
 
-            for mbq in unique_queries.iter() {
-                let st = cumul_weight_mapping.get(mbq).unwrap();
-                let old_weight = mapping.get(&mbq).unwrap();
-                mapping.insert(mbq.clone(), old_weight.clone() + (smx - st));
-                total_weight += smx - st;
+            for (fidx, c) in cumuls {
+                let delta = smx - c;
+                flat_weights[fidx] = 1.0 + delta;
+                encl[fidx] = smx;
+                total_weight += delta;
             }
             pb.inc(1);
         }
-
         pb.finish_with_message("Done");
 
-        debug!("Finished calculating weights");
-
-        let weights: Vec<f64> = pairs
+        let weights: Vec<f64> = flat_idx_of_pair.iter().map(|&fidx| flat_weights[fidx]).collect();
+        let mapping: FxHashMap<DomPair, f64> = pairs
             .iter()
-            .map(|p| *mapping.get(p).expect("Pair missing from mapping!"))
+            .zip(weights.iter())
+            .map(|(p, &w)| (p.clone(), w))
             .collect();
-        let final_total_weight: f64 = mapping.values().sum();
-        const EPSILON: f64 = 1e-9; // Tolerance for floating point comparison
 
-        debug!("Flat distribution made");
-        let final_weight_dom_pairs: Vec<(f64, DomPair)> =
-            mapping.clone().into_iter().map(|(d, w)| (w, d)).collect();
-        let sampler_res = WeightedIndex::new(&weights);
-        let sampler;
-        match sampler_res {
-            Ok(int_sampler) => {
-                debug!("Finished creating WeightedIndex sampler");
-                sampler = int_sampler
-            }
-            Err(e) => {
-                error!("Failed to create WeightedIndex sampler: {}", e);
-                error!("Degubg: Total weight: {total_weight}, Weights: {weights:?}");
-                panic!("Failed to create WeightedIndex sampler");
-            }
-        }
+        let sampler = WeightedIndex::new(&weights).unwrap_or_else(|e| {
+            error!("Failed to create WeightedIndex sampler: {}", e);
+            panic!("Failed to create WeightedIndex sampler");
+        });
 
-        // 4. Return the tuple matching the expected signature
-        (
-            final_weight_dom_pairs,
-            sampler,
-            weights,
-            total_weight,
-            mapping,
-        )
+        debug!("Flat distribution made (total_weight = {total_weight})");
+        (Vec::new(), sampler, weights, total_weight, mapping)
     }
 
     fn make_vec_to_prob_map(pairs: Vec<DomPair>, weights: Vec<f64>) -> FxHashMap<DomPair, f64> {
@@ -697,3 +799,199 @@ fn test_exact_probability_matching_uniform() {
         "Observed probabilities did not match Expected probabilities!"
     );
 }
+
+#[test]
+fn test_flat_distribution_equalizes_by_l1_distance() {
+    for (dim, side) in [(2usize, 5usize), (3usize, 3usize)] {
+        let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(dim, side, 35));
+        let all_pairs = Selector::get_dom_pairs(&db);
+        let qd = QueryDistribution::new(all_pairs.clone(), &db, DistributionType::Flat);
+
+        // 1. Every query weight must be >= 1.0 (started at 1.0 and only increased)
+        for p in &all_pairs {
+            assert!(qd.dom_pair_to_known_raw_weight[p] >= 1.0 - 1e-12);
+        }
+
+        // 2. All queries with the same semi-perimeter d must have identical cumulative enclosing prob
+        let mut by_d: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        for p in &all_pairs {
+            let d: i64 = p.0.iter().zip(p.1.iter()).map(|(a, b)| b - a).sum();
+            by_d.entry(d).or_default().push(qd.cumulative_prob_lookup(p));
+        }
+        let mut prev_prob = f64::INFINITY;
+        for (d, probs) in &by_d {
+            let first = probs[0];
+            for &pr in probs {
+                assert!(
+                    (pr - first).abs() < 1e-10,
+                    "dim {dim} side {side} d={d}: non-equal enclosing probs {first} vs {pr}"
+                );
+            }
+            assert!(first < prev_prob, "enclosing prob should strictly decrease with d={d}");
+            prev_prob = first;
+        }
+    }
+}
+
+/// Verify that the single-pass inclusion-exclusion `new_flat` produces the EXACT same raw query
+/// weights, total weight, and cumulative enclosing probabilities as the original Algorithm 2
+/// `new_flat` implementation (repeated `precompute_cumulative_results` per L1 distance).
+#[test]
+fn test_new_flat_matches_legacy_algorithm_exactly() {
+    for (dim, side) in [(2usize, 4usize), (2, 5), (2, 8), (2, 10), (3, 3), (3, 4)] {
+        let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(dim, side, 35));
+        let all_pairs = Selector::get_dom_pairs(&db);
+        let (low_pair, high_pair) = db.get_dom_pair();
+
+        // Run the new single-pass flat distribution
+        let new_qd = QueryDistribution::new(all_pairs.clone(), &db, DistributionType::Flat);
+
+        // Run the legacy Algorithm 2 loop verbatim
+        let mut legacy_mapping: FxHashMap<DomPair, f64> =
+            all_pairs.iter().map(|p| (p.clone(), 1.0)).collect();
+        let mut legacy_total: f64 = all_pairs.len() as f64;
+        let largest_l1: i64 = low_pair.iter().zip(&high_pair).map(|(a, b)| b - a).sum();
+
+        let mut by_d: Vec<Vec<DomPair>> = vec![Vec::new(); largest_l1 as usize + 1];
+        for p in &all_pairs {
+            let d: i64 = p.0.iter().zip(&p.1).map(|(a, b)| b - a).sum();
+            by_d[d as usize].push(p.clone());
+        }
+        let mut sorted_by_low = vec![all_pairs.clone(); dim];
+        let mut sorted_by_high = vec![all_pairs.clone(); dim];
+        for k in 0..dim {
+            sorted_by_low[k].sort_unstable_by_key(|p| p.0[k]);
+            sorted_by_high[k].sort_unstable_by(|a, b| b.1[k].cmp(&a.1[k]));
+        }
+        for d in (0..=largest_l1 as usize).rev() {
+            let cumul = QueryDistribution::precompute_cumulative_results(
+                &sorted_by_low,
+                &sorted_by_high,
+                &legacy_mapping,
+                &low_pair,
+                &high_pair,
+                legacy_total,
+                true,
+            );
+            let smx = by_d[d]
+                .iter()
+                .map(|q| cumul[q])
+                .fold(f64::NEG_INFINITY, f64::max);
+            for q in &by_d[d] {
+                let st = cumul[q];
+                let old_w = legacy_mapping[q];
+                legacy_mapping.insert(q.clone(), old_w + (smx - st));
+                legacy_total += smx - st;
+            }
+        }
+        let legacy_cumul_probs = QueryDistribution::precompute_cumulative_results(
+            &sorted_by_low,
+            &sorted_by_high,
+            &legacy_mapping,
+            &low_pair,
+            &high_pair,
+            legacy_total,
+            false,
+        );
+
+        assert!(
+            (new_qd.total_weight - legacy_total).abs() <= 1e-6,
+            "dim {dim} side {side}: total_weight differs: new={} vs legacy={}",
+            new_qd.total_weight,
+            legacy_total
+        );
+        let mut max_w_diff = 0.0f64;
+        let mut max_p_diff = 0.0f64;
+        for p in &all_pairs {
+            let w_diff = (new_qd.dom_pair_to_known_raw_weight[p] - legacy_mapping[p]).abs();
+            let p_diff = (new_qd.cumulative_prob_lookup(p) - legacy_cumul_probs[p]).abs();
+            max_w_diff = max_w_diff.max(w_diff);
+            max_p_diff = max_p_diff.max(p_diff);
+            assert!(
+                w_diff <= 1e-6,
+                "dim {dim} side {side} pair {p:?}: weight mismatch new={} vs legacy={}",
+                new_qd.dom_pair_to_known_raw_weight[p],
+                legacy_mapping[p]
+            );
+            assert!(
+                p_diff <= 1e-12,
+                "dim {dim} side {side} pair {p:?}: prob mismatch new={} vs legacy={}",
+                new_qd.cumulative_prob_lookup(p),
+                legacy_cumul_probs[p]
+            );
+        }
+        println!(
+            "dim={dim} side={side} ({} queries): exact match! max_weight_diff={max_w_diff:.3e}, max_prob_diff={max_p_diff:.3e}",
+            all_pairs.len()
+        );
+    }
+}
+
+#[test]
+fn test_add_noise_exact_tv_and_randomish() {
+    let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(2, 5, 35));
+    let all_pairs = Selector::get_dom_pairs(&db);
+    for dist in [
+        DistributionType::Uniform,
+        DistributionType::Gaussian,
+        DistributionType::Beta,
+        DistributionType::Flat,
+    ] {
+        let clean = QueryDistribution::new(all_pairs.clone(), &db, dist.clone());
+        for &tv in &[0.005, 0.01, 0.03, 0.05, 0.4] {
+            let noisy = QueryDistribution::new_with_noise(all_pairs.clone(), &db, dist.clone(), tv);
+            let mut pos_sum = 0.0f64;
+            let mut neg_sum = 0.0f64;
+            let mut total_p = 0.0f64;
+            let mut abs_diffs = Vec::with_capacity(all_pairs.len());
+            for pair in &all_pairs {
+                let p = clean.dom_pair_to_known_raw_weight[pair] / clean.total_weight;
+                let q = noisy.dom_pair_to_known_raw_weight[pair] / noisy.total_weight;
+                assert!(q >= 0.0, "negative probability {q} for {dist} tv={tv}");
+                total_p += q;
+                let d = q - p;
+                if d > 0.0 {
+                    pos_sum += d;
+                } else {
+                    neg_sum -= d;
+                }
+                abs_diffs.push(d.abs());
+            }
+            let actual_tv = 0.5 * (pos_sum + neg_sum);
+            assert!(
+                (total_p - 1.0).abs() < 1e-11,
+                "{dist} tv={tv}: sum(p')={total_p} != 1"
+            );
+            assert!(
+                (pos_sum - tv).abs() < 1e-11,
+                "{dist} tv={tv}: +mass={pos_sum} != {tv}"
+            );
+            assert!(
+                (neg_sum - tv).abs() < 1e-11,
+                "{dist} tv={tv}: -mass={neg_sum} != {tv}"
+            );
+            assert!(
+                (actual_tv - tv).abs() < 1e-11,
+                "{dist} tv={tv}: TV={actual_tv} != {tv}"
+            );
+            // Verify non-uniform ("randomish") assignment across queries
+            let min_d = abs_diffs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_d = abs_diffs.iter().copied().fold(0.0, f64::max);
+            assert!(
+                max_d > 2.0 * min_d + 1e-12,
+                "{dist} tv={tv}: diffs look uniform (min={min_d}, max={max_d})"
+            );
+            // Every enclosing cumulative probability must differ by at most TV
+            for pair in &all_pairs {
+                let err = (noisy.cumulative_prob_lookup(pair) - clean.cumulative_prob_lookup(pair)).abs();
+                assert!(
+                    err <= tv + 1e-11,
+                    "{dist} tv={tv}: enclosing err {err} > tv"
+                );
+            }
+        }
+    }
+}
+
+
+

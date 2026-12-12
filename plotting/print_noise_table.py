@@ -168,10 +168,10 @@ def _load_sweep_metrics(path):
     return avg_mse, c_mse, d_mse, len(runs)
 
 
-def load_noise_sweep_data(base_dir, datasets, distributions, noises=(0.01, 0.02, 0.03), grid="15x15"):
+def load_noise_sweep_data(base_dir, datasets, distributions, noises=(0.01, 0.02, 0.03, 0.04, 0.05), grid="50x50_pad10"):
     """
-    Loads the 100%-of-queries noise sweep (run_LAMA_noise_sweep.slurm): every query seen, but the true
-    distribution is `noise` away (TV) from --dist, and eps is the exact largest error (no VC bound).
+    Loads the 100%-of-queries noise sweep: every query seen, true distribution is `noise` away (TV)
+    from --dist.
     Returns: nested_data[dataset][dist] = {"clean": metrics, noise: (metrics, eps, time), ...}
     where metrics = (avg_mse, centroid_mse, diameter_mse, num_reconstructions) or None if the file is missing.
     "clean" is the noiseless 100% run on the same grid, if it exists.
@@ -197,7 +197,7 @@ def _fmt1(val):
     return "--" if val is None else f"{val:.1f}"
 
 
-def print_noise_sweep_latex(sweep_data, datasets, distributions, noises=(0.01, 0.02, 0.03)):
+def print_noise_sweep_latex(sweep_data, datasets, distributions, noises=(0.01, 0.02, 0.03, 0.04, 0.05)):
     """
     Prints one compact LaTeX table of the noise sweep (100% of queries). One column group per noise level
     (TV distance), each with 4 sub-columns: average MSE over all reconstructions, centroid and
@@ -244,14 +244,13 @@ def print_noise_sweep_latex(sweep_data, datasets, distributions, noises=(0.01, 0
     print("\\bottomrule")
     print("\\end{tabular}")
     print("\\caption{LAMa with every query observed, when the true query distribution is the given total "
-          "variation distance away from the one the attacker knows (the attacker uses the exact largest error "
-          "in any enclosing probability as $\\epsilon$). Avg.: MSE averaged over all reconstructions; "
+          "variation distance away from the one the attacker knows. Avg.: MSE averaged over all reconstructions; "
           "Cent./Diam.: centroid and diameter-midpoint convex hull MSE; \\#Rec.: reconstructions found.}")
     print("\\label{tab:lama_noise_sweep}")
     print("\\end{table*}\n")
 
 
-def save_noise_sweep_csv(sweep_data, output_dir, noises=(0.01, 0.02, 0.03)):
+def save_noise_sweep_csv(sweep_data, output_dir, noises=(0.01, 0.02, 0.03, 0.04, 0.05)):
     """Writes every number behind the sweep table to one CSV (one row per dataset/dist/noise; noise 0 = clean)."""
     os.makedirs(output_dir, exist_ok=True)
     path = f"{output_dir}/noise_sweep_table.csv"

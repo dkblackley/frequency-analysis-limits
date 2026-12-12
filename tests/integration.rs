@@ -1102,3 +1102,140 @@ fn perfect_lazy_pairs_match_tables() {
     }
 }
 
+/// The direct lazy pair path (`DirectPairOracle`, zero bitset) must enumerate the exact same set
+/// of databases as materialized tables on `flat`, `uniform`, `gaussian`, and `beta`.
+#[test]
+fn perfect_direct_lazy_pairs_match_tables() {
+    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+    let cases = [
+        ("flat", 6, 35, 0.0),
+        ("uniform", 6, 35, 0.0),
+        ("gaussian", 6, 35, 0.0),
+        ("uniform", 6, 35, 0.01),
+        ("gaussian", 6, 35, 0.01),
+        ("beta", 6, 35, 0.01),
+        ("flat", 7, 30, 0.0),
+    ];
+    for (dist, side, density, eps) in cases {
+        let loaded_db: Box<dyn Searchable + Sync> = Box::new(testDB::new(2, side, density));
+        let selector = Selector::new(dist, &loaded_db);
+        let tables = perfect_run(&loaded_db, &selector, eps, 2, false);
+
+        let (low_pair, high_pair) = loaded_db.get_dom_pair();
+        let universe = loaded_db.get_universe();
+        let largest_enc_val = flatten_nd(&high_pair, &high_pair, &low_pair);
+        let coords: Vec<Record> = (0..=largest_enc_val)
+            .map(|v| unflatten_nd(v, &high_pair, &low_pair))
+            .collect();
+        let q = &selector.query_distribution;
+        let prob = |vals: &[i64]| -> f64 {
+            let recs: Vec<Record> = vals.iter().map(|&v| coords[v as usize].clone()).collect();
+            q.cumulative_prob_lookup(&get_mbq(&recs))
+        };
+        let active_eps = if eps == 0.0 { 1e-9 } else { eps };
+        let validate = |enc: &[i64], pt: &[i64]| -> (bool, f64) {
+            let err = (prob(enc) - prob(pt)).abs();
+            (err <= active_eps, err)
+        };
+
+        let mut translator = Translator::new(largest_enc_val, universe.clone(), &2, true);
+        translator.set_lazy_pairs(true);
+        translator.process_t1(&universe, &validate);
+        translator.process_t2_direct_lazy(
+            &low_pair,
+            &high_pair,
+            &coords,
+            &q.mbq_to_cumulative_prob,
+            &q.mbq_to_cumulative_prob,
+            active_eps,
+            &validate,
+        );
+        let responses = translator.final_databases().expect("final_databases missing");
+        let num_dbs = responses.values().next().map_or(0, Vec::len);
+        let mut databases: Vec<Vec<(i64, i64)>> = (0..num_dbs)
+            .map(|d| {
+                let mut db: Vec<(i64, i64)> = responses.iter().map(|(enc, vals)| (*enc, vals[d])).collect();
+                db.sort();
+                db
+            })
+            .collect();
+        databases.sort();
+
+        assert_eq!(
+            tables.databases, databases,
+            "direct lazy oracle differs from materialized tables on {dist} {side}x{side} eps {eps}"
+        );
+    }
+}
+
+/// `--max-solutions` returns the exact set when cap >= total, and caps to <= cap distinct valid
+/// databases spread across multiple root placements when cap < total.
+#[test]
+fn perfect_max_solutions_caps_fairly() {
+    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+    // 8x8 padded with 2 cells of flat space around a 4x4 point cloud gives many translations + symmetries.
+    let loaded_db: Box<dyn Searchable + Sync> = Box::new(testDB::new(2, 6, 35));
+    let selector = Selector::new("flat", &loaded_db);
+    let exact = perfect_run(&loaded_db, &selector, 0.0, 2, true);
+    let total = exact.databases.len();
+    assert!(total >= 8, "expected at least 8 flat solutions, got {total}");
+
+    let run_with_cap = |cap: usize| -> Vec<Vec<(i64, i64)>> {
+        let (low_pair, high_pair) = loaded_db.get_dom_pair();
+        let universe = loaded_db.get_universe();
+        let largest_enc_val = flatten_nd(&high_pair, &high_pair, &low_pair);
+        let coords: Vec<Record> = (0..=largest_enc_val)
+            .map(|v| unflatten_nd(v, &high_pair, &low_pair))
+            .collect();
+        let q = &selector.query_distribution;
+        let prob = |vals: &[i64]| -> f64 {
+            let recs: Vec<Record> = vals.iter().map(|&v| coords[v as usize].clone()).collect();
+            q.cumulative_prob_lookup(&get_mbq(&recs))
+        };
+        let validate = |enc: &[i64], pt: &[i64]| -> (bool, f64) {
+            let err = (prob(enc) - prob(pt)).abs();
+            (err <= 1e-9, err)
+        };
+        let mut translator = Translator::new(largest_enc_val, universe.clone(), &2, true);
+        translator.set_lazy_pairs(true);
+        translator.set_max_solutions(Some(cap));
+        translator.process_t1(&universe, &validate);
+        translator.process_t2_direct_lazy(
+            &low_pair,
+            &high_pair,
+            &coords,
+            &q.mbq_to_cumulative_prob,
+            &q.mbq_to_cumulative_prob,
+            1e-9,
+            &validate,
+        );
+        let responses = translator.final_databases().expect("final_databases missing");
+        let num_dbs = responses.values().next().map_or(0, Vec::len);
+        let mut dbs: Vec<Vec<(i64, i64)>> = (0..num_dbs)
+            .map(|d| {
+                let mut db: Vec<(i64, i64)> = responses.iter().map(|(enc, vals)| (*enc, vals[d])).collect();
+                db.sort();
+                db
+            })
+            .collect();
+        dbs.sort();
+        dbs
+    };
+
+    // Cap >= total returns the exact set
+    let uncapped = run_with_cap(total + 50);
+    assert_eq!(uncapped, exact.databases);
+
+    // Cap < total returns exactly `cap` distinct solutions, all belonging to the exact solution set
+    let cap = (total / 2).max(1);
+    let capped = run_with_cap(cap);
+    assert_eq!(capped.len(), cap);
+    let exact_set: std::collections::HashSet<_> = exact.databases.iter().collect();
+    let unique_set: std::collections::HashSet<_> = capped.iter().collect();
+    assert_eq!(unique_set.len(), cap, "capped solutions must be distinct");
+    for db in &capped {
+        assert!(exact_set.contains(db), "capped solution not in exact solution set");
+    }
+}
+
+

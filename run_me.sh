@@ -1,30 +1,35 @@
 #!/bin/bash
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
-#   bash run_me.sh                    # 50x50 sampled sweep: 6 datasets x 3 dists x 1,2,5,10,20,30% queries,
-#                                     # ONE run per config (up to OUTPUTS = 1000 databases) into databases/50x50/
-#   bash delete_results.sh -n busstop -d gaussian -p 20%   # wipe one config's LAMa results to rerun it
+#   bash run_me.sh                    # 50x50_pad10 (70x70, --padding 10) sampled sweep: 6 datasets x 3 dists x 1,2,3,5% queries,
+#                                     # RUNS = 4 runs per config (OUTPUTS/RUNS = 250 databases each) into
+#                                     # databases/50x50_pad10_run1..4/, merged (merge_runs.py) into databases/50x50_pad10/
+#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50_pad10/ (no merge)
+#   bash delete_results.sh -n busstop -d gaussian -p 5%    # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
-#   PROBS="0.1 0.2" DISTS=uniform bash run_me.sh   # narrow the sweep
-#   NOISE=1 bash run_me.sh            # also the TV-noise sweep on GRID_2D (50x50): all queries, exact
-#                                     # frequencies, true distribution NOISES (TV) away from --dist
+#   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
+#   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05 0.3",
+#                                     # same 4-run + merge pipeline and 30m -> 4h -> 4h schedule as clean 2D)
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
-#   NOISES="0.005 0.01" NOISE=only bash run_me.sh  # other TV distances
-#   NOISE=only NOISE_PROBS=0.3 bash run_me.sh      # REALISTIC noise sweep: 30% of the queries sampled from
-#                                     # the noisy distribution, the attacker does not know the noise
-#                                     # (eps = VC bound only), pair LNS like the normal sampled runs
+#   NOISES="0.01 0.03 0.05" NOISE=only bash run_me.sh  # specific TV distances
+#   NOISE=only NOISE_PROBS=1 bash run_me.sh            # perfect-setting noise sweep (p = 1.0, --lazy-pairs)
+#   PROBS=1 DISTS="gaussian uniform flat" MAX_SOLUTIONS=1000000 bash run_me.sh
+#                                     # perfect setting (p = 1.0, --lazy-pairs, single run straight into
+#                                     # <grid>/, no LNS / no _run1..4); MAX_SOLUTIONS caps huge spaces
+#                                     # (spitz flat) fairly across roots while rigid datasets stay exact
 #
-# Noise configs use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
+# Perfect noise configs (NOISE_PROBS=1) use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
-# seconds at 50x50 (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
-# (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A noise config counts as done once
+# seconds (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
+# (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A perfect noise config counts as done once
 # results_<name>_<dist>_p1_noise<tv>.json exists (it has no "lns" field, it is not a pair-LNS result).
-# Sampled noise configs (NOISE_PROBS < 1, e.g. 0.3) run the pair LNS (--query-percent <p> --dist-noise <tv>)
-# with the normal 2D sizing, as ONE run into <grid>/ like every other config, and count as done like
-# any pair-LNS result (done once consistent).
+# Sampled noise configs (NOISE_PROBS < 1, default "0.05 0.3") use the exact same 4-run + merge pipeline
+# as regular 2D sampled runs: RUNS (4) independent runs in <grid>_run1..4/ aiming at 250 consistent DBs
+# each (30 min -> 4 h -> 4 h, --require-consistent, pool-saturation early stop), merged into <grid>/
+# via merge_runs.py --noise <tv>.
 #
 # What it does, in order:
 #   1. git pull --ff-only (NO_PULL=1 skips it); if this script changed, it restarts itself
@@ -36,48 +41,81 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (10 GB, 1-3 h by dataset size, see time_2d) so they start quickly.
-#   6. prints the status table
-# ONE run per config, always (no repeated runs, no merging): a pair-LNS result whose output is consistent
-# is DONE, however many of the OUTPUTS databases it reached before its deadline. No result, or an
-# inconsistent one, is resubmitted, at most MAX_ATTEMPTS (4) jobs per config = the first + 3 retries
-# (slurm history since logs/run_me/since; delete_results.sh resets a config's count).
+#      First attempts ask small (16 GB, 30 min for 2D, see time_2d) so they start quickly.
+#   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
+#   7. prints the status table
+# 2D sampled sweep (clean and sampled TV noise): RUNS (4) independent runs per config, each in
+# databases/<grid>_run<k>/ (input symlinked from <grid>/; the Rust binary auto-creates <grid>/<name>/<name>.json
+# from 50x50/ if missing), each aiming at OUTPUTS/RUNS (250) databases and
+# run with --require-consistent: a run stops early if its consistent pool saturates (outputs whatever >= 1
+# consistent DBs it found and does not resubmit); a run that finds no fully consistent database writes NOTHING
+# (it reruns the pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted:
+# attempt 1 gets TIME_2D_FIRST_H (0.5 h = 30 min), and retries get TIME_2D_RETRY_H (4 h), up to
+# MAX_INCONSISTENT_ATTEMPTS (3 = 30 min -> 4 h -> 4 h, then stop); every other failure (OOM, TIMEOUT, crash)
+# counts toward MAX_ATTEMPTS (4) = the first + 3 retries (slurm history since logs/run_me/since;
+# CANCELLED jobs are ignored; delete_results.sh resets the count). A run with any consistent result is done. Once no run of a config is queued and
+# every run is done or gave up (at least one done), merge_runs.py combines them round-robin (deduplicated,
+# cut at OUTPUTS) into databases/<grid>/<name>/limits/, the place the plots read (it re-merges only when a
+# run result is newer than the merge). RUNS must be the same every time.
+# Every other config (perfect p=1, HIGHDIM) is ONE run straight into its grid dir aiming at OUTPUTS.
+# High-dim runs do not use --require-consistent (they still write the restarts' best databases, flagged
+# output_is_consistent = false, which is then rerun as below).
 # A result counts as done only if results_*.json was written by the pair-LNS code (it has an "lns" field);
 # older results are copied to limits/archive_pre_lns/ before their config is rerun.
 # A pair-LNS result with output_is_consistent = false (no fully consistent database found, best ones output)
 # is NOT done: the config (or that 2D run) is resubmitted and, once the job is submitted, its results /
 # reconstruction JSON are DELETED (no archive copy), so the new run's result replaces it (the Rust
 # keep-better finds nothing to compare with). Bounded by MAX_ATTEMPTS like any other rerun.
+# 2D jobs resubmit themselves (since 2026-12-10): when the binary ends (exit 3 = no consistent database, or
+# any other exit), run_lama_one.slurm runs NO_PULL=1 bash run_me.sh for ONLY that config (LAMA_RESUBMIT =
+# name:dist:prob:noise), ignoring its own still-running job, so a failed run is resubmitted (same sizing
+# and MAX_ATTEMPTS as a manual rerun) and the last run to finish merges the config, without logging in.
+# Jobs killed by slurm (OOM, TIMEOUT) cannot do this: rerun run_me.sh for those. SELF_RESUBMIT=0 turns it off.
+# High-dim jobs never resubmit themselves.
 # Everything it prints is also saved in logs/run_me/<timestamp>.log.
 
 set -uo pipefail
 
 # ---------------------------------------------------------------- sweep definition
-GRID_2D="${GRID_2D:-50x50}"
+GRID_2D="${GRID_2D:-50x50_pad10}"
+if [[ -z "${PADDING_2D+x}" ]]; then
+    if [[ "$GRID_2D" =~ _pad([0-9]+)$ ]]; then PADDING_2D="${BASH_REMATCH[1]}"; else PADDING_2D=0; fi
+fi
 NAMES_2D=(drink spitz busstop cali highway shopparis)
 # (arrays get their own names: bash cannot export arrays, so reusing PROBS etc. lost them on the restart)
 read -r -a DISTS_ARR <<< "${DISTS:-uniform gaussian beta}"
-read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.05 0.1 0.2 0.3}"
+read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.03 0.05}"
 HIGHDIM_DIST="${HIGHDIM_DIST:-gaussian}"
 read -r -a HIGHDIM_PROBS_ARR <<< "${HIGHDIM_PROBS:-0.3}"
 NOISE="${NOISE:-}"           # 1: add the TV-noise sweep, only: nothing else
 read -r -a NOISES_ARR <<< "${NOISES:-0.005 0.01 0.02 0.03 0.04 0.05}"   # same TV distances as the 15x15 table
-NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt; OOM doubles it (bigmem past NORMAL_MAX_GB)
-NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt; TIMEOUT doubles it
+NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt for p = 1 perfect noise; OOM doubles it (bigmem past NORMAL_MAX_GB)
+NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt for p = 1 perfect noise; TIMEOUT doubles it
 NOISE_CPUS="${NOISE_CPUS:-32}"
-read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-1}"   # 1: perfect (attacker knows the noise bound); <1: sampled, noise unknown
+read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-0.05 0.3}"   # <1: sampled (4 runs + merge, noise unknown); 1: perfect (noise bound known)
+PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks ~5-6 GB on 50x50_pad10)
+PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
+PERFECT_CPUS="${PERFECT_CPUS:-16}"
+MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.0) cap (0 = unlimited)
 
 # ---------------------------------------------------------------- resources
-# Measured: Spitz 50x50 peaks at 4.1 GB, nearly all of it the 50x50 query distribution (same for every
-# dataset); the old 240 GB was the t = 2 tables, gone now. Ask small so jobs start fast: an OOM doubles it.
+# Measured: Spitz 50x50_pad10 (70x70, 6.18M queries) peaks at 5.9 GB, nearly all of it the query
+# distribution (same for every dataset). Ask small (16 GB) so jobs start fast: an OOM doubles it.
 CPUS_2D="${CPUS_2D:-16}"
-MEM_2D_GB="${MEM_2D_GB:-10}"
-OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases a run aims for (--lns-outputs)
+MEM_2D_GB="${MEM_2D_GB:-16}"
+OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
+RUNS="${RUNS:-4}"            # independent runs per 2D sampled config (merged); 1 = single run into <grid>/
+(( RUNS < 1 )) && RUNS=1
 NORMAL_MAX_GB=170      # normal nodes have 180 GB; above this go to bigmem
 BIGMEM_MAX_GB=1000
 MAX_TIME_H=160         # partitions allow 7 days
-MAX_ATTEMPTS="${MAX_ATTEMPTS:-4}"   # jobs per config: the first + 3 retries while there is no consistent result
-SETUP_MARGIN_FRAC=0.15 # the LNS gets (1 - this) of the time limit, minus 15 min, so jobs write results in time
+TIME_2D_FIRST_H="${TIME_2D_FIRST_H:-0.5}"   # 1st attempt of a 2D sampled run (0.5 h = 30 min)
+TIME_2D_RETRY_H="${TIME_2D_RETRY_H:-4}"     # retries after exit 3 (no consistent DB found)
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-4}"   # jobs per config: the first + 3 retries (OOM, TIMEOUT, crash, inconsistent high-dim)
+# 2D only: exit-3 (no consistent DB found) attempts follow 30 min -> 4 h -> 4 h (3 total attempts), then stop;
+# they do not count toward MAX_ATTEMPTS, every other failure (OOM, TIMEOUT, crash) does
+MAX_INCONSISTENT_ATTEMPTS="${MAX_INCONSISTENT_ATTEMPTS:-3}"
+SETUP_MARGIN_FRAC=0.15 # for > 1 h jobs, LNS gets (1 - this) of the time limit minus 15 min
 
 DB_ROOT="databases"
 TSV="logs/resource_usage.tsv"
@@ -96,17 +134,20 @@ to_hours() { # [D-]HH:MM:SS -> hours
         n = split(t, b, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + b[i]
         printf "%.2f", d * 24 + s / 3600 }'
 }
+fmt_slurm_time() { # hours (may be fractional, e.g. 0.5 -> 0-00:30:00, 4 -> 0-04:00:00)
+    awk -v t="$1" 'BEGIN { m = int(t * 60 + 0.5); if (m < 1) m = 1
+        printf "%d-%02d:%02d:00", int(m / 1440), int((m % 1440) / 60), m % 60 }'
+}
 
 # Rust's f64 Display, as it appears in file names: 1.0 -> 1, 0.050 -> 0.05
 rust_float() { awk -v x="$1" 'BEGIN { printf "%g", x + 0 }'; }
 
 # config line: key name dir dim dist prob default_mem_gb default_time_h cpus noise
-# (noise 0 = no noise)
+# (noise 0 = no noise; 2D sweep with RUNS > 1: one line per run, dir <grid>_run<k>, key ..._run<k>)
 configs() {
     local names=("$@") n d p k z
     [[ ${#names[@]} -eq 0 ]] && names=("${NAMES_2D[@]}")
     if [[ -n "$NOISE" ]]; then
-        # one run into <grid>/
         for n in "${names[@]}"; do
             for d in "${DISTS_ARR[@]}"; do
                 for z in "${NOISES_ARR[@]}"; do
@@ -115,8 +156,12 @@ configs() {
                         p=$(rust_float "$p")
                         if [[ "$p" == 1 ]]; then
                             echo "${n}_${d}_p1_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d 1 $NOISE_MEM_GB $NOISE_TIME_H $NOISE_CPUS $z"
-                        else
+                        elif (( RUNS == 1 )); then
                             echo "${n}_${d}_p${p}_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                        else
+                            for k in $(seq 1 "$RUNS"); do
+                                echo "${n}_${d}_p${p}_noise${z}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                            done
                         fi
                     done
                 done
@@ -127,7 +172,18 @@ configs() {
     for n in "${names[@]}"; do
         for d in "${DISTS_ARR[@]}"; do
             for p in "${PROBS_ARR[@]}"; do
-                echo "${n}_${d}_p${p}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                p=$(rust_float "$p")
+                if [[ "$p" == 1 ]]; then
+                    echo "${n}_${d}_p1@${GRID_2D} $n ${GRID_2D} 2 $d 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
+                    continue
+                fi
+                if (( RUNS == 1 )); then
+                    echo "${n}_${d}_p${p}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                    continue
+                fi
+                for k in $(seq 1 "$RUNS"); do
+                    echo "${n}_${d}_p${p}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                done
             done
         done
     done
@@ -159,7 +215,9 @@ configs() {
 # 1 h -> 0.6 h. first_consistent_secs in results (since Nov 20) gives the real time to consistency.
 time_2d() {
     local n=$1 h
-    case "$n" in spitz) h=1 ;; drink) h=2 ;; *) h=3 ;; esac
+    # 1st attempt uses TIME_2D_FIRST_H (0.5 h = 30 min); exit-3 retries step up to TIME_2D_RETRY_H (4 h)
+    # up to MAX_INCONSISTENT_ATTEMPTS (3 = 30 min -> 4 h -> 4 h, then stop). TIME_2D_H overrides both.
+    h=${TIME_2D_H:-$TIME_2D_FIRST_H}
     echo "$h"
 }
 
@@ -174,11 +232,11 @@ result_file() { echo "$DB_ROOT/$3/$2/limits/results_$(run_tag "$2" "$5" "$6" "${
 recon_file() { echo "$DB_ROOT/$3/$2/limits/$(run_tag "$2" "$5" "$6" "${7:-0}")_reconstruction.json"; }
 # none: no result from the pair-LNS code | inconsistent: no fully consistent database (rerun, overwrite)
 # | done: consistent (with however many databases it found)
-# Perfect noise configs (prob 1, no "lns" field): done as soon as the results file exists. Sampled
-# noise configs (prob < 1) are pair-LNS results like any other.
+# Perfect configs (prob 1, noiseless or noisy, no "lns" field): done as soon as the results file exists.
+# Sampled configs (prob < 1, with or without noise) are pair-LNS results (done once consistent).
 result_state() {
     local f; f=$(result_file "$@")
-    if awk -v z="${7:-0}" -v p="$6" 'BEGIN { exit !(z + 0 > 0 && p + 0 >= 1) }'; then
+    if awk -v p="$6" 'BEGIN { exit !(p + 0 >= 1) }'; then
         [[ -f "$f" ]] && echo done || echo none
         return
     fi
@@ -202,10 +260,16 @@ if l is None:  # perfect pipeline (noise configs): exhaustive enumeration, no LN
             n = "?"
     print(f"{n} DBs (all within eps, exhaustive), eps={d['eps']:.5f}, {d['time_taken'] / 3600:.2f}h")
     sys.exit()
+stop = ", pool saturated" if l.get("pool_saturated") else (", hit deadline" if l["hit_deadline"] else "")
 print(f"{l['returned']} DBs ({'all consistent' if l['output_is_consistent'] else 'NOT consistent: best found'}), "
       f"true DB in output={l['true_db_in_output']}, true DB pairs outside eps={l['true_db_pairs_outside']}, "
-      f"{d['time_taken'] / 3600:.2f}h{', hit deadline' if l['hit_deadline'] else ''}")
+      f"{d['time_taken'] / 3600:.2f}h{stop}")
 PY
+}
+
+merged_runs() { # results file -> its merged_from run labels, space separated ("" if not a merge / missing)
+    [[ -f "$1" ]] || return 0
+    python3 -c 'import json, sys; print(" ".join(sorted(json.load(open(sys.argv[1])).get("merged_from") or {})))' "$1"
 }
 
 progress_of() { # log file -> short description of where the run is
@@ -227,43 +291,76 @@ progress_of() { # log file -> short description of where the run is
 
 # ---------------------------------------------------------------- 4. resource_usage.tsv
 refresh_usage() {
+    local filter="${1:-}"
     mkdir -p logs
     local since; since=$(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)
     local tmp; tmp=$(mktemp)
-    # job lines and their .batch step (which carries MaxRSS)
-    sacct -u "$USER" -S "$since" -n -P \
-        --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit 2>/dev/null > "$tmp"
+    # job lines and their .batch step (which carries MaxRSS); retry briefly if slurmdbd hiccups
+    local ok=0 attempt
+    for attempt in 1 2 3; do
+        if sacct -u "$USER" -S "$since" -n -P \
+            --format=JobID,JobName%80,State,Elapsed,Timelimit,ReqMem,MaxRSS,AllocCPUS,Submit,ExitCode 2>/dev/null > "$tmp"; then
+            if [[ -z "${RUN_ME_SELF_JOB:-}" ]] || grep -q "^${RUN_ME_SELF_JOB}|" "$tmp"; then
+                ok=1
+                break
+            fi
+        fi
+        sleep 2
+    done
+    if (( ! ok )); then
+        rm -f "$tmp"
+        echo "ERROR: sacct failed or did not return job ${RUN_ME_SELF_JOB:-}; aborting to avoid submitting with incomplete history" >&2
+        return 1
+    fi
+    local out; out=$(mktemp "${TSV}.tmp.XXXXXX")
     {
-        printf "job_name\tjob_id\tstate\telapsed_h\tlimit_h\tpeak_gb\treq_gb\tcpus\tsubmitted\tprogress\n"
-        awk -F'|' '
+        printf "job_name\tjob_id\tstate\telapsed_h\tlimit_h\tpeak_gb\treq_gb\tcpus\tsubmitted\tprogress\texit_code\n"
+        awk -F'|' -v filt="$filter" '
+            BEGIN {
+                if (filt != "") {
+                    m = split(filt, arr, "|")
+                    for (i = 1; i <= m; i++) want[arr[i]] = 1
+                }
+            }
             $1 ~ /\.batch$/ { id = $1; sub(/\.batch$/, "", id); rss[id] = $7; next }
             $1 ~ /\./ { next }
-            $2 ~ /^LAMa_/ { order[++n] = $1; line[$1] = $0 }
+            $2 ~ /^LAMa_/ && (filt == "" || ($2 in want)) { order[++n] = $1; line[$1] = $0 }
             END { for (i = 1; i <= n; i++) { id = order[i]; print line[id] "|" rss[id] } }' "$tmp" |
-        while IFS='|' read -r id name state elapsed limit reqmem _ cpus submit rss; do
+        while IFS='|' read -r id name state elapsed limit reqmem _ cpus submit exitc rss; do
             state=${state%% *}
             if [[ "$state" == RUNNING ]]; then
                 rss=$(sstat -n -P -j "${id}.batch" --format=MaxRSS 2>/dev/null | head -1)
                 prog=$(progress_of "$LOGDIR/${name}_${id}.err")
             elif [[ "$state" == PENDING ]]; then prog="queued"
             else prog=$(progress_of "$LOGDIR/${name}_${id}.err"); fi
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$id" "$state" "$(to_hours "$elapsed")" \
-                "$(to_hours "$limit")" "$(to_gb "$rss")" "$(to_gb "$reqmem")" "$cpus" "$submit" "$prog"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$id" "$state" "$(to_hours "$elapsed")" \
+                "$(to_hours "$limit")" "$(to_gb "$rss")" "$(to_gb "$reqmem")" "$cpus" "$submit" "$prog" "${exitc%%:*}"
         done
-    } > "$TSV"
+    } > "$out"
+    mv -f "$out" "$TSV"
     rm -f "$tmp"
 }
 
-# history of one job name from the tsv: attempts, last state, last req mem/time, max peak
-# Jobs submitted before a reset in logs/run_me/resets.tsv (written by delete_results.sh: "<job name>\t<time>")
-# are ignored, so a deleted config starts with a clean history.
+# history of one job name from the tsv: attempts, last state, last req mem/time, max peak, completed peak,
+# then attempts that ended with exit code 3 (no consistent database), all other attempts, and the largest
+# memory request that ran out of memory.
+# The job that runs this from inside itself (RUN_ME_SELF_JOB, still RUNNING in sacct) counts with the exit
+# code it passed in RUN_ME_SELF_RC.
+# CANCELLED jobs (manual scancel) are ignored so cancelling queued jobs never burns attempts.
+# Jobs submitted before a reset in logs/run_me/resets.tsv (written by delete_results.sh: "<job name>\t<time>",
+# also covering its _run<k> jobs) are ignored, so a deleted config starts with a clean history.
 RESETS="logs/run_me/resets.tsv"
 history_of() {
     [[ -f "$RESETS" ]] || : > "$RESETS"
-    awk -F'\t' -v n="$1" 'FILENAME == ARGV[1] { if ($1 == n && $2 > cut) cut = $2; next }
-        FNR > 1 && $1 == n && $9 >= cut {
-            a++; st = $3; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if (st == "COMPLETED" && $6 + 0 > okpk) okpk = $6 + 0 }
-        END { printf "%d %s %s %s %s %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0 }' "$RESETS" "$TSV"
+    awk -F'\t' -v n="$1" -v self="${RUN_ME_SELF_JOB:-}" -v selfrc="${RUN_ME_SELF_RC:-}" 'FILENAME == ARGV[1] { if (($1 == n || index(n, $1 "_run") == 1) && $2 > cut) cut = $2; next }
+        FNR > 1 && $1 == n && $9 >= cut && $3 !~ /^CANCELLED/ {
+            rc = ($2 == self && self != "") ? selfrc : $11
+            if (rc == "3") inc++; else oth++
+            a++; st = $3
+            # the calling job is still RUNNING in sacct; the binary killed with SIGKILL (137) inside it was an OOM
+            if ($2 == self && self != "" && rc == "137") st = "OUT_OF_MEMORY"; req = $7; lim = $5; if ($6 + 0 > pk) pk = $6 + 0; if ((st == "COMPLETED" || rc == "3") && $6 + 0 > okpk) okpk = $6 + 0
+            if (st == "OUT_OF_MEMORY" && $7 + 0 > oomreq) oomreq = $7 + 0 }
+        END { printf "%d %s %s %s %s %s %d %d %s\n", a + 0, (st == "" ? "-" : st), (req == "" ? 0 : req), (lim == "" ? 0 : lim), pk + 0, okpk + 0, inc + 0, oth + 0, oomreq + 0 }' "$RESETS" "$TSV"
 }
 
 # ---------------------------------------------------------------- main
@@ -285,16 +382,24 @@ main() {
     fi
 
     local ts; ts=$(date +%Y%m%d_%H%M%S)
+    local log_file="logs/run_me/${ts}${RUN_ME_SELF_JOB:+_job${RUN_ME_SELF_JOB}}.log"
     mkdir -p logs/run_me "$LOGDIR"
-    exec > >(tee -a "logs/run_me/$ts.log") 2>&1
+    exec > >(tee -a "$log_file") 2>&1
     echo "run_me.sh $(date +%FT%T)  mode: $mode${DRY_RUN:+  (DRY_RUN: nothing is submitted)}"
-    git log -1 --format='   code: %h %ci %s'
+    command -v git >/dev/null 2>&1 && git log -1 --format='   code: %h %ci %s'
 
     # 2. exec bits
     chmod u+x ./*.sh ./*.slurm 2>/dev/null || true
 
     # queued/running LAMa jobs, by name
-    local queued; queued=$(squeue -u "$USER" -h -o "%j" 2>/dev/null | grep '^LAMa_' | sort -u)
+    # (RUN_ME_SELF_JOB: run from inside a finishing 2D job, see run_lama_one.slurm; that job is still in
+    # squeue while it runs this, so it must not count as queued or its own run is never resubmitted)
+    local squeue_out
+    if ! squeue_out=$(squeue -u "$USER" -h -o "%i %j" 2>/dev/null); then
+        echo "ERROR: squeue failed; aborting to avoid duplicate submissions" >&2
+        exit 1
+    fi
+    local queued; queued=$(awk -v self="${RUN_ME_SELF_JOB:-}" '$1 != self && $2 ~ /^LAMa_/ { print $2 }' <<< "$squeue_out" | sort -u)
 
     # 3. binary
     local dep=""
@@ -320,61 +425,117 @@ main() {
     fi
 
     # 4. usage
+    # Self-resubmit jobs use a private, config-filtered TSV so concurrent finishing jobs never
+    # race on logs/resource_usage.tsv (and finish in ~1 s instead of scanning thousands of jobs).
+    local filter_jns=""
+    if [[ -n "${RUN_ME_SELF_JOB:-}" ]]; then
+        TSV=$(mktemp "${TMPDIR:-/tmp}/lama_usage.XXXXXX")
+        trap 'rm -f "$TSV"' EXIT
+        filter_jns=$(while read -r key _; do job_name "$key"; done < <(configs "$@") | paste -sd'|' -)
+    fi
     echo "== $TSV"
-    refresh_usage
-    echo "   $(($(wc -l < "$TSV") - 1)) LAMa jobs since $(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)"
+    refresh_usage "$filter_jns" || exit 1
+    echo "   $(($(wc -l < "$TSV") - 1)) LAMa jobs since $(cat logs/run_me/since 2>/dev/null || echo 2026-11-17)${filter_jns:+ (this config only)}"
 
     # 5. submit
     local n_done=0 n_queued=0 n_sub=0 n_giveup=0
     local status_lines=()
+    # per 2D merged config (base key): runs with a result, any run busy (queued / submitted now), runs given up
+    declare -A run_have=() run_busy=() run_gaveup=() base_info=()
     while read -r key name dir dim dist prob mem time cpus noise; do
         local jn; jn=$(job_name "$key")
         local res; res=$(result_file "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")
         local rstate; rstate=$(result_state "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")
-        if [[ "$rstate" == done ]]; then
+        local bkey=""
+        if [[ "$dir" =~ ^(.+)_run([0-9]+)$ ]]; then
+            local base=${BASH_REMATCH[1]} run=${BASH_REMATCH[2]}
+            bkey=${key%_run*}
+            base_info[$bkey]="$name $base $dim $dist $prob $noise"
+            : "${run_have[$bkey]:=}" "${run_busy[$bkey]:=0}" "${run_gaveup[$bkey]:=0}"
+            if [[ "$rstate" == done ]]; then
+                run_have[$bkey]+=" run$run"
+                status_lines+=("RUN DONE $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")")
+                continue
+            fi
+            # the run dir reads the input from <grid>/<name>/<name>.json (Rust auto-creates it if missing)
+            if [[ -z "${DRY_RUN:-}" && ! -e "$DB_ROOT/$dir/$name/$name.json" ]]; then
+                mkdir -p "$DB_ROOT/$dir/$name"
+                ln -sf "../../$base/$name/$name.json" "$DB_ROOT/$dir/$name/$name.json"
+            fi
+        elif [[ "$rstate" == done ]]; then
             n_done=$((n_done + 1))
             status_lines+=("DONE     $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")")
             continue
         fi
         if grep -qx "$jn" <<< "$queued"; then
             n_queued=$((n_queued + 1))
+            [[ -n "$bkey" ]] && run_busy[$bkey]=1
             status_lines+=("QUEUED   $key  $(awk -F'\t' -v n="$jn" '$1 == n { p = $3 " " $10 " (peak " $6 "/" $7 " GB, " $4 "/" $5 " h)" } END { print p }' "$TSV")")
             continue
         fi
         [[ $mode == status ]] && { status_lines+=("TODO     $key  $(history_of "$jn" | awk '{ print ($1 ? $1 " attempt(s), last " $2 : "never run") }')"); continue; }
 
         # size from this config's history
-        local attempts last req lim peak okpeak
-        read -r attempts last req lim peak okpeak <<< "$(history_of "$jn")"
-        if (( attempts >= MAX_ATTEMPTS )); then
+        local attempts last req lim peak okpeak n_inc n_oth oomreq
+        read -r attempts last req lim peak okpeak n_inc n_oth oomreq <<< "$(history_of "$jn")"
+        # 2D: exit-3 (inconsistent) jobs have their own cap; high-dim: every attempt counts toward MAX_ATTEMPTS
+        [[ "$dim" != 2 ]] && { n_oth=$attempts; n_inc=0; }
+        if (( n_oth >= MAX_ATTEMPTS || n_inc >= MAX_INCONSISTENT_ATTEMPTS )); then
             n_giveup=$((n_giveup + 1))
-            status_lines+=("GAVE UP  $key  $attempts attempts, last $last: see $LOGDIR/${jn}_*.err (MAX_ATTEMPTS=$MAX_ATTEMPTS)")
+            [[ -n "$bkey" ]] && run_gaveup[$bkey]=$(( run_gaveup[$bkey] + 1 ))
+            status_lines+=("GAVE UP  $key  $attempts attempts ($n_inc no consistent DB, $n_oth other), last $last: see $LOGDIR/${jn}_*.err (MAX_ATTEMPTS=$MAX_ATTEMPTS, MAX_INCONSISTENT_ATTEMPTS=$MAX_INCONSISTENT_ATTEMPTS)")
             continue
         fi
-        # hit its LNS deadline before OUTPUTS consistent databases: rerun with the default time (no doubling)
+        local is_perfect=0
+        awk -v p="$prob" 'BEGIN { exit !(p + 0 >= 1) }' && is_perfect=1
+        # 2D sampled retry schedule: 1st attempt uses TIME_2D_FIRST_H (0.5 h = 30 min); after an
+        # inconsistent exit (rc=3), retries step up to TIME_2D_RETRY_H (4 h), up to MAX_INCONSISTENT_ATTEMPTS (3)
+        if [[ "$dim" == 2 && -z "${TIME_2D_H:-}" ]] && (( !is_perfect && n_inc > 0 )); then
+            time="$TIME_2D_RETRY_H"
+        fi
+        # OOM doubles memory; TIMEOUT doubles the previous limit (never below the scheduled time)
         case "$last" in
             OUT_OF_MEMORY) mem=$(awk -v r="$req" -v p="$peak" -v m="$mem" 'BEGIN { x = 2 * r; if (1.5 * p > x) x = 1.5 * p; if (m > x) x = m; printf "%d", x + 0.5 }') ;;
-            TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%d", x + 0.5 }') ;;
+            TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%g", x }') ;;
         esac
-        # a config that completed before (e.g. an older code version): its real peak + 50%, at least 8 GB
+        # a config that completed before (e.g. an older code version), or ran to the end without a consistent
+        # DB (exit 3, FAILED): its real peak + 50%, never below the default request
         if [[ "$last" != OUT_OF_MEMORY ]] && awk -v p="$okpeak" 'BEGIN { exit !(p > 0) }'; then
-            mem=$(awk -v p="$okpeak" 'BEGIN { x = 1.5 * p; if (x < 8) x = 8; printf "%d", x + 0.5 }')
+            mem=$(awk -v p="$okpeak" -v m="$mem" 'BEGIN { x = 1.5 * p; if (x < m) x = m; printf "%d", x + 0.5 }')
         fi
-        (( time > MAX_TIME_H )) && time=$MAX_TIME_H
+        # never below 1.5x a request that already ran out of memory
+        mem=$(awk -v m="$mem" -v o="$oomreq" 'BEGIN { x = 1.5 * o; if (m > x) x = m; printf "%d", x + 0.5 }')
+        time=$(awk -v t="$time" -v mx="$MAX_TIME_H" 'BEGIN { if (t + 0 > mx + 0) t = mx; printf "%g", t + 0 }')
         local part=normal
         (( mem > NORMAL_MAX_GB )) && part=bigmem
         (( mem > BIGMEM_MAX_GB )) && mem=$BIGMEM_MAX_GB
-        local lns_h; lns_h=$(awk -v t="$time" -v f="$SETUP_MARGIN_FRAC" 'BEGIN { x = t * (1 - f) - 0.25; if (x < 0.25) x = 0.25; printf "%.2f", x }')
-        local args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding 0 --query-percent $prob --lns-hours $lns_h --lns-outputs $OUTPUTS"
-        # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
-        [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
-        # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
-        if [[ "$noise" != 0 && "$prob" != 1 ]]; then
-            args+=" --dist-noise $noise"
-        # perfect noise: all queries, exact frequencies, no LNS; enumeration has no deadline
-        elif [[ "$noise" != 0 ]]; then
-            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding 0 --query-percent 1.0 --dist-noise $noise --lazy-pairs"
-            lns_h="no deadline, exhaustive enumeration"
+        local lns_h sym_s=600
+        if awk -v t="$time" 'BEGIN { exit !(t + 0 <= 1.0) }'; then
+            # short job (e.g. 0.5 h = 30 min): 21 min LNS + 3 min symmetry pick + 6 min setup/save margin
+            sym_s=180
+            lns_h=$(awk -v t="$time" 'BEGIN { x = t * 0.70; if (x < 0.15) x = 0.15; printf "%.2f", x }')
+        else
+            lns_h=$(awk -v t="$time" -v f="$SETUP_MARGIN_FRAC" 'BEGIN { x = t * (1 - f) - 0.25; if (x < 0.25) x = 0.25; printf "%.2f", x }')
+        fi
+        local outs=$OUTPUTS
+        [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
+        local pad=0
+        [[ "$dim" == 2 ]] && pad=$PADDING_2D
+        local args
+        if (( is_perfect )); then
+            # perfect setting (noiseless or noisy): all queries, exact frequencies, no LNS
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent 1.0 --lazy-pairs"
+            [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
+            (( MAX_SOLUTIONS > 0 )) && args+=" --max-solutions $MAX_SOLUTIONS"
+            lns_h="perfect enumeration$( (( MAX_SOLUTIONS > 0 )) && echo ", max $MAX_SOLUTIONS DBs" )"
+        else
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs --symmetry-secs $sym_s"
+            # 2D: never write an inconsistent output (rerun the pipeline / exit 3 instead); high-dim still writes
+            [[ "$dim" == 2 ]] && args+=" --require-consistent"
+            # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
+            [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
+            # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
+            [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
         fi
 
         # keep results of the old (pre pair-LNS) code next to the new ones
@@ -386,17 +547,24 @@ main() {
             cp -n "$(recon_file "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")" "$old/" 2>/dev/null
         fi
 
-        local desc="${mem}G ${cpus}cpu ${time}h $part (LNS ${lns_h}$([[ $noise == 0 || $prob != 1 ]] && echo h))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
+        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h, sym ${sym_s}s" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
         if [[ -n "${DRY_RUN:-}" ]]; then
             status_lines+=("WOULD    $key  $desc")
+            [[ -n "$bkey" ]] && run_busy[$bkey]=1
             continue
         fi
+        # 2D runs (--require-consistent) resubmit themselves: when the job ends, run_lama_one.slurm runs
+        # this script for just this config, which resubmits the run (exit 3 = no consistent DB, or any other
+        # failure; MAX_ATTEMPTS still caps it) or merges once every run is done. SELF_RESUBMIT=0: off
+        local resub=""
+        [[ "$dim" == 2 && "${SELF_RESUBMIT:-1}" != 0 ]] && resub=",LAMA_RESUBMIT=$name:$dist:$prob:$noise"
         local jid
         jid=$(sbatch --parsable $dep --job-name="$jn" --partition="$part" --cpus-per-task="$cpus" --mem="${mem}G" \
-            --time="$(awk -v t="$time" 'BEGIN { printf "%d-%02d:00:00", int(t / 24), t % 24 }')" \
+            --time="$(fmt_slurm_time "$time")" \
             --output="$LOGDIR/%x_%j.out" --error="$LOGDIR/%x_%j.err" \
-            --export=ALL,LAMA_ARGS="$args" run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
+            --export=ALL,LAMA_ARGS="$args"$resub run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
         n_sub=$((n_sub + 1))
+        [[ -n "$bkey" ]] && run_busy[$bkey]=1
         # inconsistent result: delete it now (only once the job is submitted), so the new run overwrites it
         # instead of the Rust keep-better comparing against it or archiving one of the two
         if [[ "$rstate" == inconsistent ]]; then
@@ -405,13 +573,40 @@ main() {
         status_lines+=("SUBMIT   $key  job $jid: $desc")
     done < <(configs "$@")
 
-    # 6. summary
+    # 6. merge every 2D config with no run queued and every run done or given up (at least one done)
+    if (( ${#base_info[@]} > 0 )); then
+        [[ $mode == submit && -z "${DRY_RUN:-}" ]] && { echo; echo "== merging runs ($RUNS per config) into $GRID_2D"; }
+        local b bname bbase bdim bdist bprob bnoise have
+        for b in "${!base_info[@]}"; do
+            read -r bname bbase bdim bdist bprob bnoise <<< "${base_info[$b]}"
+            have=$(wc -w <<< "${run_have[$b]}")
+            if (( run_busy[$b] || have == 0 || have + run_gaveup[$b] < RUNS )); then
+                status_lines+=("PENDING  $b  merge waits: $have/$RUNS runs done, ${run_gaveup[$b]} gave up$( (( run_busy[$b] )) && echo ", runs queued/running")")
+                continue
+            fi
+            local mres; mres=$(result_file "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob" "$bnoise")
+            if [[ $mode == submit && -z "${DRY_RUN:-}" ]]; then
+                local mnoise=()
+                awk -v z="${bnoise:-0}" 'BEGIN { exit !(z + 0 > 0) }' && mnoise=(--noise "$bnoise")
+                echo "   $(python3 merge_runs.py --root "$DB_ROOT" --grid "$bbase" --name "$bname" --dist "$bdist" --prob "$(rust_float "$bprob")" "${mnoise[@]}" --runs "$RUNS" --outputs "$OUTPUTS" 2>&1 | tail -1)"
+            fi
+            local want; want=$(tr ' ' '\n' <<< "${run_have[$b]}" | sed '/^$/d' | sort | paste -sd' ')
+            if [[ -f "$mres" && "$(merged_runs "$mres")" == "$want" ]]; then
+                n_done=$((n_done + 1))
+                status_lines+=("DONE     $b  $(result_line "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob" "$bnoise") (merged: $want)")
+            else
+                status_lines+=("TO MERGE $b  $have run(s): $want (run bash run_me.sh)")
+            fi
+        done
+    fi
+
+    # 7. summary
     echo
     echo "== status ($n_done done, $n_queued queued/running, $n_sub submitted now, $n_giveup gave up)"
     printf '%s\n' "${status_lines[@]}" | sort
     echo
-    echo "Per job (actual peak memory vs requested, how far it got): column -t -s\$'\\t' $TSV | less -S"
-    echo "Saved to logs/run_me/$ts.log. Later: bash run_me.sh status"
+    echo "Per job (actual peak memory vs requested, how far it got): column -t -s\$'\\t' logs/resource_usage.tsv | less -S"
+    echo "Saved to $log_file. Later: bash run_me.sh status"
 }
 
 # main is called on the last line, so bash has read the whole file before git pull can change it

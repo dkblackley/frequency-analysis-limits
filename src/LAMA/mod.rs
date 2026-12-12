@@ -32,11 +32,14 @@ pub mod translator;
 pub mod utility;
 
 /// What lama_attack did. RestartNeeded: Pumpkin found no t = 1 start (sampled setting); the caller
-/// reruns the whole pipeline, which draws a new query sample.
+/// reruns the whole pipeline, which draws a new query sample. Inconsistent: the pair LNS found no fully
+/// consistent database and --require-consistent was set, so nothing was written; the caller reruns the
+/// pipeline if time is left, otherwise exits non-zero (run_me.sh resubmits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackOutcome {
     Finished,
     RestartNeeded,
+    Inconsistent,
     Failed,
 }
 
@@ -58,6 +61,10 @@ pub struct SampledSearch {
     pub pipeline_attempt: usize,
     /// Seconds Pumpkin gets to find the t = 1 start
     pub start_secs: f64,
+    /// Parallel all-different-only start solves (0 = as many as fit in memory, see lazy_lns)
+    pub start_solves: usize,
+    /// Memory limit (GB) for sizing start_solves = 0 (0 = the job's cgroup limit)
+    pub start_mem_gb: f64,
     /// Perfect setting (--query-percent 1.0), t = 2: check pairs on demand instead of building the
     /// pair tables (--lazy-pairs, lazy_pairs.rs). Same databases, far less memory. Default: tables.
     pub lazy_pairs: bool,
@@ -67,11 +74,24 @@ pub struct SampledSearch {
     pub symmetry_pick: bool,
     /// Wall-clock budget of the symmetry pick in seconds (runs after the LNS deadline)
     pub symmetry_secs: f64,
+    /// Sampled setting: if no fully consistent database is found, write NOTHING and return
+    /// AttackOutcome::Inconsistent (--require-consistent; run_me.sh passes it for 2D runs only).
+    /// Default off: the restarts' best databases are written, flagged output_is_consistent = false.
+    pub require_consistent: bool,
+    /// Perfect setting (--query-percent 1.0): optional cap on total enumerated databases (0 = unlimited).
+    /// When set, root placements are deterministically shuffled and sampled evenly across roots.
+    pub max_solutions: usize,
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if no new distinct
+    /// consistent DB is added for this many seconds (0 = disabled).
+    pub pool_stall_secs: f64,
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if this many
+    /// consecutive consistent restarts add 0 new distinct DBs (0 = disabled).
+    pub pool_stall_restarts: usize,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0 }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0, pool_stall_secs: 120.0, pool_stall_restarts: 8 }
     }
 }
 
@@ -273,6 +293,13 @@ pub fn lama_attack(
         info!("--lazy-pairs: t = 2 pair constraints are checked on demand (no pair tables built)");
         translator.set_lazy_pairs(true);
     }
+    if perfect && sampled_search.max_solutions > 0 {
+        info!(
+            "--max-solutions {}: capping perfect-setting enumeration (fairly sampled across root placements)",
+            sampled_search.max_solutions
+        );
+        translator.set_max_solutions(Some(sampled_search.max_solutions));
+    }
 
     let query_dist_ref = &selector.query_distribution;
     let attacker_dist_ref = attacker_dist.as_ref().unwrap_or(query_dist_ref);
@@ -401,6 +428,8 @@ pub fn lama_attack(
             stall_steps: sampled_search.stall_steps,
             near_pairs: sampled_search.near_pairs,
             start_secs: sampled_search.start_secs,
+            start_solves: sampled_search.start_solves,
+            start_mem_gb: sampled_search.start_mem_gb,
             value_symmetries: if sampled_search.symmetry_pick {
                 grid_value_symmetries(&low_pair, &high_pair, largest_possible_val)
             } else {
@@ -408,6 +437,8 @@ pub fn lama_attack(
             },
             value_coords: (0..=largest_possible_val).map(|v| unflatten_nd(v, &high_pair, &low_pair)).collect(),
             symmetry_secs: sampled_search.symmetry_secs,
+            pool_stall_secs: sampled_search.pool_stall_secs,
+            pool_stall_restarts: sampled_search.pool_stall_restarts,
             deadline: (sampled_search.lns_hours > 0.0)
                 .then(|| Instant::now() + Duration::from_secs_f64(sampled_search.lns_hours * 3600.0)),
             ..LnsConfig::default()
@@ -422,6 +453,11 @@ pub fn lama_attack(
             error!("Pair LNS found no reconstruction at all");
             return AttackOutcome::Failed;
         }
+        if sampled_search.require_consistent && !summary.output_is_consistent {
+            error!("Pair LNS found no fully consistent database (best: {} pairs outside eps); \
+                    --require-consistent: nothing written", summary.best_pairs_outside);
+            return AttackOutcome::Inconsistent;
+        }
         translator.metadata.recons_per_t.insert(2, found.len());
         responses = enc_of_var
             .iter()
@@ -435,7 +471,23 @@ pub fn lama_attack(
             let start_t = Instant::now();
             info!("Recursively computing frequencies for {i} tuples");
 
-            translator.process_t_greater_than_1(i, &universe, &validate_candidate);
+            if sampled_search.lazy_pairs && i == 2 && translator.estimated_pair_bits() > 500_000_000 {
+                let est_mb = translator.estimated_pair_bits() / 8 / 1_000_000;
+                info!(
+                    "PairBits would require ~{est_mb} MB; using DirectPairOracle (on-the-fly MBQ lookup, no bitset)"
+                );
+                translator.process_t2_direct_lazy(
+                    &low_pair,
+                    &high_pair,
+                    &coords,
+                    &query_dist_ref.mbq_to_cumulative_prob,
+                    &attacker_dist_ref.mbq_to_cumulative_prob,
+                    active_eps,
+                    &validate_candidate,
+                );
+            } else {
+                translator.process_t_greater_than_1(i, &universe, &validate_candidate);
+            }
 
             let end_t = Instant::now();
             debug!(
@@ -682,15 +734,41 @@ fn save_reconstruction_data(
     unique_name: &str,
     loaded_db: &Box<dyn Searchable + Sync>,
 ) {
-    let data: Vec<Vec<ReconstructionDataPoint>> = into_recon_data(responses, loaded_db);
+    use serde::ser::{SerializeSeq, Serializer};
 
     fs::create_dir_all(file_path).unwrap();
 
-    // Create the file and wrap it in a BufWriter for better performance
+    // Stream one database at a time so huge outputs (e.g. 1,000,000 DBs) use O(n) RAM
+    // instead of materializing all Vec<Vec<ReconstructionDataPoint>> in memory at once.
+    // Produces byte-for-byte identical JSON to serde_json::to_writer_pretty(&into_recon_data(...)).
     let file = File::create(format!("{file_path}/{unique_name}_reconstruction.json")).unwrap();
-    let writer = BufWriter::new(file);
+    let writer = BufWriter::with_capacity(1 << 20, file);
+    let mut ser = serde_json::Serializer::pretty(writer);
 
-    serde_json::to_writer_pretty(writer, &data).unwrap();
+    let entries: Vec<(Vec<f64>, &Vec<i64>)> = responses
+        .iter()
+        .map(|(&encrypted_true, encrypted_recons)| {
+            (loaded_db.decrypt_point_f64(&encrypted_true), encrypted_recons)
+        })
+        .collect();
+    let num_dbs = entries.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+
+    let mut seq = ser.serialize_seq(Some(num_dbs)).unwrap();
+    let mut db_buf: Vec<ReconstructionDataPoint> = Vec::with_capacity(entries.len());
+    for i in 0..num_dbs {
+        db_buf.clear();
+        for (true_vec, encrypted_recons) in &entries {
+            if let Some(&encrypted_recon) = encrypted_recons.get(i) {
+                db_buf.push(ReconstructionDataPoint {
+                    true_points: true_vec.clone(),
+                    reconstructed_points: loaded_db.decrypt_point_f64(&encrypted_recon),
+                    unscaled_points: None,
+                });
+            }
+        }
+        seq.serialize_element(&db_buf).unwrap();
+    }
+    seq.end().unwrap();
 }
 
 

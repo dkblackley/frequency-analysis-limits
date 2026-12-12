@@ -56,12 +56,14 @@ def main():
     ap.add_argument("--name", required=True)
     ap.add_argument("--dist", required=True)
     ap.add_argument("--prob", required=True, help="as in the file names (Rust f64 Display: 0.01, 0.1, 0.3)")
+    ap.add_argument("--noise", default="0", help="TV distance as in the file names (0 = noiseless)")
     ap.add_argument("--runs", type=int, default=4)
     ap.add_argument("--outputs", type=int, default=1000)
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
-    stem = f"{a.name}_{a.dist}_p{a.prob}"
+    noise_str = a.noise if a.noise and float(a.noise) > 0 else ""
+    stem = f"{a.name}_{a.dist}_p{a.prob}" + (f"_noise{noise_str}" if noise_str else "")
     out_dir = os.path.join(a.root, a.grid, a.name, "limits")
     out_res = os.path.join(out_dir, f"results_{stem}.json")
     out_rec = os.path.join(out_dir, f"{stem}_reconstruction.json")
@@ -116,6 +118,7 @@ def main():
     l["restarts_consistent"] = sum(s[1]["lns"].get("restarts_consistent", 0) for s in sources)
     l["true_db_in_output"] = any(s[1]["lns"].get("true_db_in_output") for s in sources)
     l["hit_deadline"] = any(s[1]["lns"].get("hit_deadline") for s in sources)
+    l["pool_saturated"] = any(s[1]["lns"].get("pool_saturated") for s in sources)
     out["number_of_databases"] = len(merged)
     l["centroid_mse"], l["mean_db_mse"], l["first_db_mse"] = mse_info(merged)
     out["merged_from"] = per_source

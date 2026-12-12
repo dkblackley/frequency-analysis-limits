@@ -1,36 +1,35 @@
 #!/bin/bash
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
-#   bash run_me.sh                    # 50x50_pad10 (70x70, --padding 10) sampled sweep: 6 datasets x 3 dists x 1,2,3,5,10,20,30% queries,
+#   bash run_me.sh                    # 50x50_pad10 (70x70, --padding 10) sampled sweep: 6 datasets x 3 dists x 1,2,3,5% queries,
 #                                     # RUNS = 4 runs per config (OUTPUTS/RUNS = 250 databases each) into
 #                                     # databases/50x50_pad10_run1..4/, merged (merge_runs.py) into databases/50x50_pad10/
 #   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50_pad10/ (no merge)
-#   bash delete_results.sh -n busstop -d gaussian -p 20%   # wipe one config's LAMa results to rerun it
+#   bash delete_results.sh -n busstop -d gaussian -p 5%    # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
-#   PROBS="0.1 0.2" DISTS=uniform bash run_me.sh   # narrow the sweep
-#   NOISE=1 bash run_me.sh            # also the TV-noise sweep on GRID_2D (50x50_pad10): all queries, exact
-#                                     # frequencies, true distribution NOISES (TV) away from --dist
+#   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
+#   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05 0.3",
+#                                     # same 4-run + merge pipeline and 30m -> 4h -> 4h schedule as clean 2D)
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
-#   NOISES="0.005 0.01" NOISE=only bash run_me.sh  # other TV distances
-#   NOISE=only NOISE_PROBS=0.3 bash run_me.sh      # REALISTIC noise sweep: 30% of the queries sampled from
-#                                     # the noisy distribution, the attacker does not know the noise
-#                                     # (eps = VC bound only), pair LNS like the normal sampled runs
+#   NOISES="0.01 0.03 0.05" NOISE=only bash run_me.sh  # specific TV distances
+#   NOISE=only NOISE_PROBS=1 bash run_me.sh            # perfect-setting noise sweep (p = 1.0, --lazy-pairs)
 #   PROBS=1 DISTS="gaussian uniform flat" MAX_SOLUTIONS=1000000 bash run_me.sh
 #                                     # perfect setting (p = 1.0, --lazy-pairs, single run straight into
 #                                     # <grid>/, no LNS / no _run1..4); MAX_SOLUTIONS caps huge spaces
 #                                     # (spitz flat) fairly across roots while rigid datasets stay exact
 #
-# Noise configs use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
+# Perfect noise configs (NOISE_PROBS=1) use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
 # seconds (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
-# (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A noise config counts as done once
+# (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A perfect noise config counts as done once
 # results_<name>_<dist>_p1_noise<tv>.json exists (it has no "lns" field, it is not a pair-LNS result).
-# Sampled noise configs (NOISE_PROBS < 1, e.g. 0.3) run the pair LNS (--query-percent <p> --dist-noise <tv>)
-# with the normal 2D sizing, as ONE run into <grid>/ like every other config, and count as done like
-# any pair-LNS result (done once consistent).
+# Sampled noise configs (NOISE_PROBS < 1, default "0.05 0.3") use the exact same 4-run + merge pipeline
+# as regular 2D sampled runs: RUNS (4) independent runs in <grid>_run1..4/ aiming at 250 consistent DBs
+# each (30 min -> 4 h -> 4 h, --require-consistent, pool-saturation early stop), merged into <grid>/
+# via merge_runs.py --noise <tv>.
 #
 # What it does, in order:
 #   1. git pull --ff-only (NO_PULL=1 skips it); if this script changed, it restarts itself
@@ -45,7 +44,7 @@
 #      First attempts ask small (16 GB, 30 min for 2D, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
-# 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
+# 2D sampled sweep (clean and sampled TV noise): RUNS (4) independent runs per config, each in
 # databases/<grid>_run<k>/ (input symlinked from <grid>/; the Rust binary auto-creates <grid>/<name>/<name>.json
 # from 50x50/ if missing), each aiming at OUTPUTS/RUNS (250) databases and
 # run with --require-consistent: a run stops early if its consistent pool saturates (outputs whatever >= 1
@@ -58,9 +57,9 @@
 # every run is done or gave up (at least one done), merge_runs.py combines them round-robin (deduplicated,
 # cut at OUTPUTS) into databases/<grid>/<name>/limits/, the place the plots read (it re-merges only when a
 # run result is newer than the merge). RUNS must be the same every time.
-# Every other config (noise, HIGHDIM) is ONE run straight into its grid dir aiming at OUTPUTS. 2D sampled
-# noise runs (NOISE_PROBS < 1) also get --require-consistent; high-dim runs do not (they still write the
-# restarts' best databases, flagged output_is_consistent = false, which is then rerun as below).
+# Every other config (perfect p=1, HIGHDIM) is ONE run straight into its grid dir aiming at OUTPUTS.
+# High-dim runs do not use --require-consistent (they still write the restarts' best databases, flagged
+# output_is_consistent = false, which is then rerun as below).
 # A result counts as done only if results_*.json was written by the pair-LNS code (it has an "lns" field);
 # older results are copied to limits/archive_pre_lns/ before their config is rerun.
 # A pair-LNS result with output_is_consistent = false (no fully consistent database found, best ones output)
@@ -85,15 +84,15 @@ fi
 NAMES_2D=(drink spitz busstop cali highway shopparis)
 # (arrays get their own names: bash cannot export arrays, so reusing PROBS etc. lost them on the restart)
 read -r -a DISTS_ARR <<< "${DISTS:-uniform gaussian beta}"
-read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.03 0.05 0.1 0.2 0.3}"
+read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.03 0.05}"
 HIGHDIM_DIST="${HIGHDIM_DIST:-gaussian}"
 read -r -a HIGHDIM_PROBS_ARR <<< "${HIGHDIM_PROBS:-0.3}"
 NOISE="${NOISE:-}"           # 1: add the TV-noise sweep, only: nothing else
 read -r -a NOISES_ARR <<< "${NOISES:-0.005 0.01 0.02 0.03 0.04 0.05}"   # same TV distances as the 15x15 table
-NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt; OOM doubles it (bigmem past NORMAL_MAX_GB)
-NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt; TIMEOUT doubles it
+NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt for p = 1 perfect noise; OOM doubles it (bigmem past NORMAL_MAX_GB)
+NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt for p = 1 perfect noise; TIMEOUT doubles it
 NOISE_CPUS="${NOISE_CPUS:-32}"
-read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-1}"   # 1: perfect (attacker knows the noise bound); <1: sampled, noise unknown
+read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-0.05 0.3}"   # <1: sampled (4 runs + merge, noise unknown); 1: perfect (noise bound known)
 PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks ~5-6 GB on 50x50_pad10)
 PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
 PERFECT_CPUS="${PERFECT_CPUS:-16}"
@@ -149,7 +148,6 @@ configs() {
     local names=("$@") n d p k z
     [[ ${#names[@]} -eq 0 ]] && names=("${NAMES_2D[@]}")
     if [[ -n "$NOISE" ]]; then
-        # one run into <grid>/
         for n in "${names[@]}"; do
             for d in "${DISTS_ARR[@]}"; do
                 for z in "${NOISES_ARR[@]}"; do
@@ -158,8 +156,12 @@ configs() {
                         p=$(rust_float "$p")
                         if [[ "$p" == 1 ]]; then
                             echo "${n}_${d}_p1_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d 1 $NOISE_MEM_GB $NOISE_TIME_H $NOISE_CPUS $z"
-                        else
+                        elif (( RUNS == 1 )); then
                             echo "${n}_${d}_p${p}_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                        else
+                            for k in $(seq 1 "$RUNS"); do
+                                echo "${n}_${d}_p${p}_noise${z}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                            done
                         fi
                     done
                 done
@@ -412,11 +414,11 @@ main() {
         if [[ "$dir" =~ ^(.+)_run([0-9]+)$ ]]; then
             local base=${BASH_REMATCH[1]} run=${BASH_REMATCH[2]}
             bkey=${key%_run*}
-            base_info[$bkey]="$name $base $dim $dist $prob"
+            base_info[$bkey]="$name $base $dim $dist $prob $noise"
             : "${run_have[$bkey]:=}" "${run_busy[$bkey]:=0}" "${run_gaveup[$bkey]:=0}"
             if [[ "$rstate" == done ]]; then
                 run_have[$bkey]+=" run$run"
-                status_lines+=("RUN DONE $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob")")
+                status_lines+=("RUN DONE $key  $(result_line "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")")
                 continue
             fi
             # the run dir reads the input from <grid>/<name>/<name>.json (Rust auto-creates it if missing)
@@ -538,22 +540,24 @@ main() {
     # 6. merge every 2D config with no run queued and every run done or given up (at least one done)
     if (( ${#base_info[@]} > 0 )); then
         [[ $mode == submit && -z "${DRY_RUN:-}" ]] && { echo; echo "== merging runs ($RUNS per config) into $GRID_2D"; }
-        local b bname bbase bdim bdist bprob have
+        local b bname bbase bdim bdist bprob bnoise have
         for b in "${!base_info[@]}"; do
-            read -r bname bbase bdim bdist bprob <<< "${base_info[$b]}"
+            read -r bname bbase bdim bdist bprob bnoise <<< "${base_info[$b]}"
             have=$(wc -w <<< "${run_have[$b]}")
             if (( run_busy[$b] || have == 0 || have + run_gaveup[$b] < RUNS )); then
                 status_lines+=("PENDING  $b  merge waits: $have/$RUNS runs done, ${run_gaveup[$b]} gave up$( (( run_busy[$b] )) && echo ", runs queued/running")")
                 continue
             fi
-            local mres; mres=$(result_file "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob")
+            local mres; mres=$(result_file "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob" "$bnoise")
             if [[ $mode == submit && -z "${DRY_RUN:-}" ]]; then
-                echo "   $(python3 merge_runs.py --root "$DB_ROOT" --grid "$bbase" --name "$bname" --dist "$bdist" --prob "$(rust_float "$bprob")" --runs "$RUNS" --outputs "$OUTPUTS" 2>&1 | tail -1)"
+                local mnoise=()
+                awk -v z="${bnoise:-0}" 'BEGIN { exit !(z + 0 > 0) }' && mnoise=(--noise "$bnoise")
+                echo "   $(python3 merge_runs.py --root "$DB_ROOT" --grid "$bbase" --name "$bname" --dist "$bdist" --prob "$(rust_float "$bprob")" "${mnoise[@]}" --runs "$RUNS" --outputs "$OUTPUTS" 2>&1 | tail -1)"
             fi
             local want; want=$(tr ' ' '\n' <<< "${run_have[$b]}" | sed '/^$/d' | sort | paste -sd' ')
             if [[ -f "$mres" && "$(merged_runs "$mres")" == "$want" ]]; then
                 n_done=$((n_done + 1))
-                status_lines+=("DONE     $b  $(result_line "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob") (merged: $want)")
+                status_lines+=("DONE     $b  $(result_line "$b" "$bname" "$bbase" "$bdim" "$bdist" "$bprob" "$bnoise") (merged: $want)")
             else
                 status_lines+=("TO MERGE $b  $have run(s): $want (run bash run_me.sh)")
             fi

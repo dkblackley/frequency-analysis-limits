@@ -42,17 +42,19 @@
 #   5. submits every config that has no new-format result and no queued/running job, sizing each job from
 #      its own history: OOM -> 2x memory (bigmem past NORMAL_MAX_GB), TIMEOUT (slurm killed it, no result)
 #      -> 2x time, and a config that completed before asks for its real peak + 50% instead of the default.
-#      First attempts ask small (16 GB, 4 h, see time_2d) so they start quickly.
+#      First attempts ask small (16 GB, 30 min for 2D, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
 # 2D sampled sweep (since 2026-12-09, as before Dec 3): RUNS (4) independent runs per config, each in
 # databases/<grid>_run<k>/ (input symlinked from <grid>/; the Rust binary auto-creates <grid>/<name>/<name>.json
 # from 50x50/ if missing), each aiming at OUTPUTS/RUNS (250) databases and
-# run with --require-consistent: a run that finds no fully consistent database writes NOTHING (it reruns the
-# pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted, at most
-# MAX_INCONSISTENT_ATTEMPTS (20) such exit-3 jobs per run; every other failure (OOM, TIMEOUT, crash) counts
-# toward MAX_ATTEMPTS (4) = the first + 3 retries (slurm history since logs/run_me/since;
-# delete_results.sh resets the count). A run with a result is done. Once no run of a config is queued and
+# run with --require-consistent: a run stops early if its consistent pool saturates (outputs whatever >= 1
+# consistent DBs it found and does not resubmit); a run that finds no fully consistent database writes NOTHING
+# (it reruns the pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted:
+# attempt 1 gets TIME_2D_FIRST_H (0.5 h = 30 min), and retries get TIME_2D_RETRY_H (4 h), up to
+# MAX_INCONSISTENT_ATTEMPTS (3 = 30 min -> 4 h -> 4 h, then stop); every other failure (OOM, TIMEOUT, crash)
+# counts toward MAX_ATTEMPTS (4) = the first + 3 retries (slurm history since logs/run_me/since;
+# CANCELLED jobs are ignored; delete_results.sh resets the count). A run with any consistent result is done. Once no run of a config is queued and
 # every run is done or gave up (at least one done), merge_runs.py combines them round-robin (deduplicated,
 # cut at OUTPUTS) into databases/<grid>/<name>/limits/, the place the plots read (it re-merges only when a
 # run result is newer than the merge). RUNS must be the same every time.
@@ -108,12 +110,13 @@ RUNS="${RUNS:-4}"            # independent runs per 2D sampled config (merged); 
 NORMAL_MAX_GB=170      # normal nodes have 180 GB; above this go to bigmem
 BIGMEM_MAX_GB=1000
 MAX_TIME_H=160         # partitions allow 7 days
+TIME_2D_FIRST_H="${TIME_2D_FIRST_H:-0.5}"   # 1st attempt of a 2D sampled run (0.5 h = 30 min)
+TIME_2D_RETRY_H="${TIME_2D_RETRY_H:-4}"     # retries after exit 3 (no consistent DB found)
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-4}"   # jobs per config: the first + 3 retries (OOM, TIMEOUT, crash, inconsistent high-dim)
-# 2D only: jobs that ended with exit 3 (--require-consistent found no consistent database) have their own,
-# larger cap, since those jobs resubmit themselves and a new query sample often converges; they do not count
-# toward MAX_ATTEMPTS, every other ending of a 2D job does
-MAX_INCONSISTENT_ATTEMPTS="${MAX_INCONSISTENT_ATTEMPTS:-20}"
-SETUP_MARGIN_FRAC=0.15 # the LNS gets (1 - this) of the time limit, minus 15 min, so jobs write results in time
+# 2D only: exit-3 (no consistent DB found) attempts follow 30 min -> 4 h -> 4 h (3 total attempts), then stop;
+# they do not count toward MAX_ATTEMPTS, every other failure (OOM, TIMEOUT, crash) does
+MAX_INCONSISTENT_ATTEMPTS="${MAX_INCONSISTENT_ATTEMPTS:-3}"
+SETUP_MARGIN_FRAC=0.15 # for > 1 h jobs, LNS gets (1 - this) of the time limit minus 15 min
 
 DB_ROOT="databases"
 TSV="logs/resource_usage.tsv"
@@ -131,6 +134,10 @@ to_hours() { # [D-]HH:MM:SS -> hours
     awk -v t="$1" 'BEGIN { d = 0; if (index(t, "-")) { split(t, a, "-"); d = a[1]; t = a[2] }
         n = split(t, b, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + b[i]
         printf "%.2f", d * 24 + s / 3600 }'
+}
+fmt_slurm_time() { # hours (may be fractional, e.g. 0.5 -> 0-00:30:00, 4 -> 0-04:00:00)
+    awk -v t="$1" 'BEGIN { m = int(t * 60 + 0.5); if (m < 1) m = 1
+        printf "%d-%02d:%02d:00", int(m / 1440), int((m % 1440) / 60), m % 60 }'
 }
 
 # Rust's f64 Display, as it appears in file names: 1.0 -> 1, 0.050 -> 0.05
@@ -206,11 +213,9 @@ configs() {
 # 1 h -> 0.6 h. first_consistent_secs in results (since Nov 20) gives the real time to consistency.
 time_2d() {
     local n=$1 h
-    # 4 h for every dataset (user's choice, 2026-12-10 night; 2 h earlier that evening: no highway run
-    # reached consistency in LNS 1.45 h; the 28 consistent highway results had first_consistent_secs
-    # 3.8k-11.2k s, 4 h -> LNS 3.15 h = 11.3k s covers all; before Dec 10 spitz 1 h, drink 2 h, others 3 h).
-    # Failed runs resubmit themselves. TIME_2D_H overrides it.
-    h=${TIME_2D_H:-4}
+    # 1st attempt uses TIME_2D_FIRST_H (0.5 h = 30 min); exit-3 retries step up to TIME_2D_RETRY_H (4 h)
+    # up to MAX_INCONSISTENT_ATTEMPTS (3 = 30 min -> 4 h -> 4 h, then stop). TIME_2D_H overrides both.
+    h=${TIME_2D_H:-$TIME_2D_FIRST_H}
     echo "$h"
 }
 
@@ -253,9 +258,10 @@ if l is None:  # perfect pipeline (noise configs): exhaustive enumeration, no LN
             n = "?"
     print(f"{n} DBs (all within eps, exhaustive), eps={d['eps']:.5f}, {d['time_taken'] / 3600:.2f}h")
     sys.exit()
+stop = ", pool saturated" if l.get("pool_saturated") else (", hit deadline" if l["hit_deadline"] else "")
 print(f"{l['returned']} DBs ({'all consistent' if l['output_is_consistent'] else 'NOT consistent: best found'}), "
       f"true DB in output={l['true_db_in_output']}, true DB pairs outside eps={l['true_db_pairs_outside']}, "
-      f"{d['time_taken'] / 3600:.2f}h{', hit deadline' if l['hit_deadline'] else ''}")
+      f"{d['time_taken'] / 3600:.2f}h{stop}")
 PY
 }
 
@@ -315,13 +321,14 @@ refresh_usage() {
 # memory request that ran out of memory.
 # The job that runs this from inside itself (RUN_ME_SELF_JOB, still RUNNING in sacct) counts with the exit
 # code it passed in RUN_ME_SELF_RC.
+# CANCELLED jobs (manual scancel) are ignored so cancelling queued jobs never burns attempts.
 # Jobs submitted before a reset in logs/run_me/resets.tsv (written by delete_results.sh: "<job name>\t<time>",
 # also covering its _run<k> jobs) are ignored, so a deleted config starts with a clean history.
 RESETS="logs/run_me/resets.tsv"
 history_of() {
     [[ -f "$RESETS" ]] || : > "$RESETS"
     awk -F'\t' -v n="$1" -v self="${RUN_ME_SELF_JOB:-}" -v selfrc="${RUN_ME_SELF_RC:-}" 'FILENAME == ARGV[1] { if (($1 == n || index(n, $1 "_run") == 1) && $2 > cut) cut = $2; next }
-        FNR > 1 && $1 == n && $9 >= cut {
+        FNR > 1 && $1 == n && $9 >= cut && $3 !~ /^CANCELLED/ {
             rc = ($2 == self && self != "") ? selfrc : $11
             if (rc == "3") inc++; else oth++
             a++; st = $3
@@ -441,10 +448,17 @@ main() {
             status_lines+=("GAVE UP  $key  $attempts attempts ($n_inc no consistent DB, $n_oth other), last $last: see $LOGDIR/${jn}_*.err (MAX_ATTEMPTS=$MAX_ATTEMPTS, MAX_INCONSISTENT_ATTEMPTS=$MAX_INCONSISTENT_ATTEMPTS)")
             continue
         fi
-        # hit its LNS deadline before OUTPUTS consistent databases: rerun with the default time (no doubling)
+        local is_perfect=0
+        awk -v p="$prob" 'BEGIN { exit !(p + 0 >= 1) }' && is_perfect=1
+        # 2D sampled retry schedule: 1st attempt uses TIME_2D_FIRST_H (0.5 h = 30 min); after an
+        # inconsistent exit (rc=3), retries step up to TIME_2D_RETRY_H (4 h), up to MAX_INCONSISTENT_ATTEMPTS (3)
+        if [[ "$dim" == 2 && -z "${TIME_2D_H:-}" ]] && (( !is_perfect && n_inc > 0 )); then
+            time="$TIME_2D_RETRY_H"
+        fi
+        # OOM doubles memory; TIMEOUT doubles the previous limit (never below the scheduled time)
         case "$last" in
             OUT_OF_MEMORY) mem=$(awk -v r="$req" -v p="$peak" -v m="$mem" 'BEGIN { x = 2 * r; if (1.5 * p > x) x = 1.5 * p; if (m > x) x = m; printf "%d", x + 0.5 }') ;;
-            TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%d", x + 0.5 }') ;;
+            TIMEOUT)       time=$(awk -v l="$lim" -v t="$time" 'BEGIN { x = 2 * l; if (t > x) x = t; printf "%g", x }') ;;
         esac
         # a config that completed before (e.g. an older code version), or ran to the end without a consistent
         # DB (exit 3, FAILED): its real peak + 50%, never below the default request
@@ -453,17 +467,22 @@ main() {
         fi
         # never below 1.5x a request that already ran out of memory
         mem=$(awk -v m="$mem" -v o="$oomreq" 'BEGIN { x = 1.5 * o; if (m > x) x = m; printf "%d", x + 0.5 }')
-        (( time > MAX_TIME_H )) && time=$MAX_TIME_H
+        time=$(awk -v t="$time" -v mx="$MAX_TIME_H" 'BEGIN { if (t + 0 > mx + 0) t = mx; printf "%g", t + 0 }')
         local part=normal
         (( mem > NORMAL_MAX_GB )) && part=bigmem
         (( mem > BIGMEM_MAX_GB )) && mem=$BIGMEM_MAX_GB
-        local lns_h; lns_h=$(awk -v t="$time" -v f="$SETUP_MARGIN_FRAC" 'BEGIN { x = t * (1 - f) - 0.25; if (x < 0.25) x = 0.25; printf "%.2f", x }')
+        local lns_h sym_s=600
+        if awk -v t="$time" 'BEGIN { exit !(t + 0 <= 1.0) }'; then
+            # short job (e.g. 0.5 h = 30 min): 21 min LNS + 3 min symmetry pick + 6 min setup/save margin
+            sym_s=180
+            lns_h=$(awk -v t="$time" 'BEGIN { x = t * 0.70; if (x < 0.15) x = 0.15; printf "%.2f", x }')
+        else
+            lns_h=$(awk -v t="$time" -v f="$SETUP_MARGIN_FRAC" 'BEGIN { x = t * (1 - f) - 0.25; if (x < 0.25) x = 0.25; printf "%.2f", x }')
+        fi
         local outs=$OUTPUTS
         [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
         local pad=0
         [[ "$dim" == 2 ]] && pad=$PADDING_2D
-        local is_perfect=0
-        awk -v p="$prob" 'BEGIN { exit !(p + 0 >= 1) }' && is_perfect=1
         local args
         if (( is_perfect )); then
             # perfect setting (noiseless or noisy): all queries, exact frequencies, no LNS
@@ -472,7 +491,7 @@ main() {
             (( MAX_SOLUTIONS > 0 )) && args+=" --max-solutions $MAX_SOLUTIONS"
             lns_h="perfect enumeration$( (( MAX_SOLUTIONS > 0 )) && echo ", max $MAX_SOLUTIONS DBs" )"
         else
-            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs"
+            args="--dir-path $DB_ROOT/$dir --name $name --t 2 --dim $dim --dist $dist --padding $pad --query-percent $prob --lns-hours $lns_h --lns-outputs $outs --symmetry-secs $sym_s"
             # 2D: never write an inconsistent output (rerun the pipeline / exit 3 instead); high-dim still writes
             [[ "$dim" == 2 ]] && args+=" --require-consistent"
             # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
@@ -490,7 +509,7 @@ main() {
             cp -n "$(recon_file "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")" "$old/" 2>/dev/null
         fi
 
-        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
+        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h, sym ${sym_s}s" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
         if [[ -n "${DRY_RUN:-}" ]]; then
             status_lines+=("WOULD    $key  $desc")
             [[ -n "$bkey" ]] && run_busy[$bkey]=1
@@ -503,7 +522,7 @@ main() {
         [[ "$dim" == 2 && "${SELF_RESUBMIT:-1}" != 0 ]] && resub=",LAMA_RESUBMIT=$name:$dist:$prob:$noise"
         local jid
         jid=$(sbatch --parsable $dep --job-name="$jn" --partition="$part" --cpus-per-task="$cpus" --mem="${mem}G" \
-            --time="$(awk -v t="$time" 'BEGIN { printf "%d-%02d:00:00", int(t / 24), t % 24 }')" \
+            --time="$(fmt_slurm_time "$time")" \
             --output="$LOGDIR/%x_%j.out" --error="$LOGDIR/%x_%j.err" \
             --export=ALL,LAMA_ARGS="$args"$resub run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
         n_sub=$((n_sub + 1))

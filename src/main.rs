@@ -132,6 +132,16 @@ pub struct Args {
     /// while smaller exact spaces are still enumerated completely.
     #[arg(long, default_value = "0")]
     max_solutions: usize,
+
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if no new distinct
+    /// consistent DB is added to the pool for this many seconds (0 = disabled).
+    #[arg(long, default_value = "120")]
+    lns_pool_stall_secs: f64,
+
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if this many
+    /// consecutive consistent restarts add 0 new distinct DBs (0 = disabled).
+    #[arg(long, default_value = "8")]
+    lns_pool_stall_restarts: usize,
 }
 
 /// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
@@ -314,6 +324,8 @@ fn main() {
                     symmetry_secs: args.symmetry_secs,
                     require_consistent: args.require_consistent,
                     max_solutions: args.max_solutions,
+                    pool_stall_secs: args.lns_pool_stall_secs,
+                    pool_stall_restarts: args.lns_pool_stall_restarts,
                 },
             );
             match outcome {

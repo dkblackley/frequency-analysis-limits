@@ -81,11 +81,17 @@ pub struct SampledSearch {
     /// Perfect setting (--query-percent 1.0): optional cap on total enumerated databases (0 = unlimited).
     /// When set, root placements are deterministically shuffled and sampled evenly across roots.
     pub max_solutions: usize,
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if no new distinct
+    /// consistent DB is added for this many seconds (0 = disabled).
+    pub pool_stall_secs: f64,
+    /// Sampled setting: once at least one consistent DB is found, stop LNS early if this many
+    /// consecutive consistent restarts add 0 new distinct DBs (0 = disabled).
+    pub pool_stall_restarts: usize,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0 }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0, pool_stall_secs: 120.0, pool_stall_restarts: 8 }
     }
 }
 
@@ -431,6 +437,8 @@ pub fn lama_attack(
             },
             value_coords: (0..=largest_possible_val).map(|v| unflatten_nd(v, &high_pair, &low_pair)).collect(),
             symmetry_secs: sampled_search.symmetry_secs,
+            pool_stall_secs: sampled_search.pool_stall_secs,
+            pool_stall_restarts: sampled_search.pool_stall_restarts,
             deadline: (sampled_search.lns_hours > 0.0)
                 .then(|| Instant::now() + Duration::from_secs_f64(sampled_search.lns_hours * 3600.0)),
             ..LnsConfig::default()

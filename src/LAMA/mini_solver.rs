@@ -686,8 +686,14 @@ impl CpModel {
     }
 
 
+    /// Scale factor for squared probability error `(err^2 * COST_SCALE).round() as i64`.
+    /// 1e7 keeps rounding dead-zone at err < 0.000224 (vs 0.00224 at 1e5), preserving subtle
+    /// symmetry-breaking signals (such as flipY under Beta/Gaussian) without risking i32 overflow.
+    pub const COST_SCALE: f64 = 10_000_000.0;
+
     /// Penalty for a t-tuple whose values fell outside epsilon (not a row in its table).
-    pub const OUTSIDE_EPSILON: i64 = 10_000_000;
+    /// Sized well above the maximum possible sum of in-epsilon costs at `COST_SCALE`.
+    pub const OUTSIDE_EPSILON: i64 = 1_000_000_000_000;
     // true: top-k over every database any restart visits; false: only each restart's final database
     pub const KEEP_EVERY_VISITED: bool = false;
 

@@ -288,7 +288,7 @@ impl Translator {
 
                 let costs: Vec<i64> = valid_plaintexts
                     .iter()
-                    .map(|(_, prob)| (prob.powf(2.0) * 1_000_00.0).round() as i64)
+                    .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
                     .collect();
 
                 valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
@@ -437,7 +437,7 @@ impl Translator {
 
             let costs: Vec<i64> = valid_plaintexts
                 .iter()
-                .map(|(_, prob)| (prob.powf(2.0) * 1_000_00.0).round() as i64)
+                .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
                 .collect();
 
             valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
@@ -642,7 +642,7 @@ impl Translator {
 
             let costs: Vec<i64> = valid_plaintexts
                 .iter()
-                .map(|(_, prob)| (prob.powf(2.0) * 1_000_00.0).round() as i64)
+                .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
                 .collect();
 
             valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
@@ -749,7 +749,7 @@ impl Translator {
                 if !is_valid {
                     panic!("Solver broken! Returned invalid assignment.");
                 }
-                costs.push((prob.powf(2.0) * 1_000_00.0).round() as i64);
+                costs.push((prob.powf(2.0) * CpModel::COST_SCALE).round() as i64);
                 // valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
                 // let costs: Vec<i64> = (0..valid_plaintexts.len() as i64).collect();
             }

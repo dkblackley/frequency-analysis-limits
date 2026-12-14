@@ -220,8 +220,8 @@ impl<'a> PairLns<'a> {
     }
 
     fn cost_of(err: f64) -> i64 {
-        // Same scale as Translator (prob.powf(2.0) * 1_000_00.0)
-        (err.powf(2.0) * 1_000_00.0).round() as i64
+        // Same scale as Translator (prob.powf(2.0) * CpModel::COST_SCALE)
+        (err.powf(2.0) * CpModel::COST_SCALE).round() as i64
     }
 
     /// Cost of the pair (i, j) holding values (a, b), None if outside epsilon (or a == b).
@@ -700,6 +700,8 @@ impl<'a> PairLns<'a> {
         if !cfg.value_symmetries.is_empty() && !out.is_empty() {
             out = self.pick_symmetry(out, cfg, &mut summary);
             summary.output_is_consistent = out[0].total_error < Self::OUTSIDE_EPSILON;
+            summary.best_total_error = out[0].total_error;
+            summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
         }
         summary.returned = out.len();
         summary.true_db_in_output = out.iter().any(|r| r.assignment == truth);
@@ -736,6 +738,15 @@ impl<'a> PairLns<'a> {
         let polish_until = t0 + Duration::from_secs_f64(cfg.symmetry_secs / 2.0);
         let end = t0 + Duration::from_secs_f64(cfg.symmetry_secs);
         let d0 = out[0].assignment.clone();
+        // Coordinate -> flattened value lookup for attacker-side global translation snapping
+        // (lets pick_symmetry escape 1-2+ cell shifted local minima on padded grids, which
+        // 4-record LNS neighbourhoods cannot globally translate).
+        let coord_to_val: FxHashMap<&[i64], i64> = cfg
+            .value_coords
+            .iter()
+            .enumerate()
+            .map(|(v, c)| (c.as_slice(), v as i64))
+            .collect();
         // orientation 0 = as found, k = value_symmetries[k - 1]
         let starts: Vec<Vec<i64>> = std::iter::once(d0.clone())
             .chain(cfg.value_symmetries.iter().map(|p| d0.iter().map(|&v| p[v as usize]).collect()))
@@ -743,7 +754,13 @@ impl<'a> PairLns<'a> {
         let polished: Vec<(i64, Vec<i64>)> = starts
             .into_par_iter()
             .enumerate()
-            .map(|(k, a)| self.polish(a, cfg, polish_until, 1_000_003 + k as u64))
+            .map(|(k, a)| {
+                let snapped = self.snap_translation(a, &cfg.value_coords, &coord_to_val);
+                let (_, p) = self.polish(snapped, cfg, polish_until, 1_000_003 + k as u64);
+                let final_a = self.snap_translation(p, &cfg.value_coords, &coord_to_val);
+                let err = self.score_total_seq(&final_a);
+                (err, final_a)
+            })
             .collect();
         summary.symmetry_images = cfg.value_symmetries.len();
         summary.symmetry_polished_errors = polished.iter().map(|p| p.0).collect();
@@ -853,6 +870,120 @@ impl<'a> PairLns<'a> {
         result
     }
 
+    /// Sequential total error of a full database (used inside parallel symmetry-orientation tasks).
+    fn score_total_seq(&self, assignment: &[i64]) -> i64 {
+        let mut total = 0i64;
+        for i in 0..self.n {
+            total += self.t1(i, assignment[i]);
+            for j in (i + 1)..self.n {
+                total += self
+                    .pair_cost(i, j, assignment[i], assignment[j])
+                    .unwrap_or(Self::OUTSIDE_EPSILON);
+            }
+        }
+        total
+    }
+
+    /// Leakage-only global translation snapping: tries small integer grid shifts `delta` that keep
+    /// every record in bounds (preserving all-different) and returns the lowest-error shifted
+    /// database under LAMa's own objective. Used by `pick_symmetry` so padded-grid reflections do
+    /// not get trapped in 1-2+ cell shifted local minima that 4-record LNS moves cannot translate.
+    fn snap_translation(
+        &self,
+        start: Vec<i64>,
+        value_coords: &[Vec<i64>],
+        coord_to_val: &FxHashMap<&[i64], i64>,
+    ) -> Vec<i64> {
+        if value_coords.is_empty() || coord_to_val.is_empty() {
+            return start;
+        }
+        let dims = value_coords[0].len();
+        if dims == 0 || dims > 3 {
+            return start;
+        }
+
+        let try_shift = |base: &[i64], delta: &[i64]| -> Option<Vec<i64>> {
+            let mut buf = vec![0i64; dims];
+            let mut out = Vec::with_capacity(base.len());
+            for &v in base {
+                let c = value_coords.get(v as usize)?;
+                for d in 0..dims {
+                    buf[d] = c[d] + delta[d];
+                }
+                let &nv = coord_to_val.get(buf.as_slice())?;
+                out.push(nv);
+            }
+            Some(out)
+        };
+
+        let mut best_a = start;
+        let mut best_err = self.score_total_seq(&best_a);
+
+        // 1. Initial grid search: (-2..=2)^2 in 2D (25 shifts) or (-1..=1)^3 in 3D (27 shifts).
+        let radius: i64 = if dims <= 2 { 2 } else { 1 };
+        let origin = best_a.clone();
+        let mut stack: Vec<Vec<i64>> = vec![vec![]];
+        for _ in 0..dims {
+            let mut next = Vec::new();
+            for prefix in stack {
+                for step in -radius..=radius {
+                    let mut p = prefix.clone();
+                    p.push(step);
+                    next.push(p);
+                }
+            }
+            stack = next;
+        }
+        for delta in &stack {
+            if delta.iter().all(|&x| x == 0) {
+                continue;
+            }
+            if let Some(cand) = try_shift(&origin, delta) {
+                let err = self.score_total_seq(&cand);
+                if err < best_err {
+                    best_err = err;
+                    best_a = cand;
+                }
+            }
+        }
+
+        // 2. Greedy +/-1 hill-climb for larger shifts (up to 4 extra steps).
+        let mut unit_deltas: Vec<Vec<i64>> = vec![vec![]];
+        for _ in 0..dims {
+            let mut next = Vec::new();
+            for prefix in unit_deltas {
+                for step in -1i64..=1 {
+                    let mut p = prefix.clone();
+                    p.push(step);
+                    next.push(p);
+                }
+            }
+            unit_deltas = next;
+        }
+        for _ in 0..4 {
+            let mut improved = false;
+            let cur = best_a.clone();
+            for delta in &unit_deltas {
+                if delta.iter().all(|&x| x == 0) {
+                    continue;
+                }
+                if let Some(cand) = try_shift(&cur, delta) {
+                    let err = self.score_total_seq(&cand);
+                    if err < best_err {
+                        best_err = err;
+                        best_a = cand;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+
+        best_a
+    }
+
     /// Phase 1's LNS steps from `start` until `until`, 3000 steps, or (once every pair is within eps) 300
     /// steps without improving. Returns (total error, assignment). Used by `pick_symmetry`.
     fn polish(&self, start: Vec<i64>, cfg: &LnsConfig, until: Instant, seed: u64) -> (i64, Vec<i64>) {
@@ -865,7 +996,9 @@ impl<'a> PairLns<'a> {
                 break;
             }
             since += 1;
-            let violated_vars: Vec<usize> = (0..self.n).filter(|&v| viol[v] > 0).collect();
+            let violated_vars: Vec<usize> = (0..self.n)
+                .filter(|&v| viol[v] > 0 || !self.t1_cost[v].contains_key(&assignment[v]))
+                .collect();
             let mut freed: Vec<usize> = Vec::new();
             if let Some(&v) = violated_vars.choose(&mut rng) {
                 let partners: Vec<usize> = (0..self.n)
@@ -1237,8 +1370,13 @@ impl<'a> PairLns<'a> {
         let mut max_cost: i64 = 0;
         for &v in freed {
             for &a in &domain_of[&v] {
-                let mut cost = self.t1(v, a);
-                let mut outside = 0usize;
+                let (mut cost, mut outside) = match self.t1_cost[v].get(&a) {
+                    Some(&c) => {
+                        max_cost = max_cost.max(c);
+                        (c, 0usize)
+                    }
+                    None => (0, 1usize),
+                };
                 if !t1_only {
                     for u in 0..self.n {
                         if u == v || freed_set.contains(&u) {
@@ -1282,14 +1420,60 @@ impl<'a> PairLns<'a> {
             }
         }
 
-        // A pair outside epsilon costs more than any single in-epsilon row (kept small so Pumpkin's
-        // i32 sum can't overflow; the caller re-scores exactly with OUTSIDE_EPSILON).
-        let penalty: i64 = max_cost + 1;
+        // Pumpkin's `equals(error_terms, 0)` sums the upper bounds of EVERY term in `error_terms`
+        // (all domain literals across `freed` + all pair rows) in `i32` arithmetic. If that raw sum
+        // overflows `i32::MAX`, Pumpkin panics in its conflict resolver. Scale in-epsilon costs
+        // down only when needed (scale = 1 on normal 50x50/70x70 runs) and cap `penalty` so the
+        // sum of ALL coefficients in `error_terms` plus `max_error` stays safely below 5e8 << i32::MAX.
+        const PUMPKIN_BUDGET: i64 = 500_000_000;
+        const IN_EPS_BUDGET: i64 = 100_000_000;
+        let raw_all_in_eps: i64 = value_terms.iter().map(|&(_, _, c, _)| c).sum::<i64>()
+            + pair_rows.iter().flat_map(|(_, rows)| rows.iter().map(|r| r.2)).sum::<i64>();
+        let cost_div: i64 = if raw_all_in_eps > IN_EPS_BUDGET {
+            (raw_all_in_eps + IN_EPS_BUDGET - 1) / IN_EPS_BUDGET
+        } else {
+            1
+        };
+        let scaled_max_cost = max_cost / cost_div;
+
+        let mut max_var_in_eps: FxHashMap<usize, i64> = FxHashMap::default();
+        let mut max_var_outside: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut all_in_eps_sum: i64 = 0;
+        let mut all_outside_sum: i64 = 0;
+        for &(v, _, cost, outside) in &value_terms {
+            let sc = cost / cost_div;
+            all_in_eps_sum += sc;
+            all_outside_sum += outside as i64;
+            let ec = max_var_in_eps.entry(v).or_insert(0);
+            *ec = (*ec).max(sc);
+            let eo = max_var_outside.entry(v).or_insert(0);
+            *eo = (*eo).max(outside);
+        }
+        for (_, rows) in &pair_rows {
+            for &(_, _, c) in rows {
+                all_in_eps_sum += c / cost_div;
+            }
+            all_outside_sum += 1;
+        }
+        let max_in_eps_sum: i64 =
+            max_var_in_eps.values().sum::<i64>() + pair_rows.len() as i64 * scaled_max_cost;
+        let max_outside_sum: i64 =
+            max_var_outside.values().map(|&o| o as i64).sum::<i64>() + pair_rows.len() as i64;
+        let total_outside_coeff = all_outside_sum + max_outside_sum;
+        let penalty: i64 = if total_outside_coeff > 0 {
+            let ideal = max_in_eps_sum + 1;
+            let avail = (PUMPKIN_BUDGET - all_in_eps_sum - max_in_eps_sum).max(total_outside_coeff);
+            let safe_cap = (avail / total_outside_coeff).max(1);
+            ideal.min(safe_cap).max(1)
+        } else {
+            (scaled_max_cost + 1).max(1)
+        };
+
         let mut error_terms = Vec::new();
         let mut max_error: i64 = 0;
         let mut per_var_max: FxHashMap<usize, i64> = FxHashMap::default();
         for &(v, a, cost, outside) in &value_terms {
-            let c = cost.min(Self::OUTSIDE_EPSILON) + outside as i64 * penalty; // t1 outside can't happen: domains are t1 values
+            let c = (cost / cost_div) + outside as i64 * penalty;
             let e = per_var_max.entry(v).or_insert(0);
             *e = (*e).max(c);
             if c > 0 {
@@ -1306,18 +1490,19 @@ impl<'a> PairLns<'a> {
                 let row = solver.new_literal();
                 solver.add_clause(vec![row.get_false_predicate(), predicate![record_var[i] == a as i32]], tag).ok()?;
                 solver.add_clause(vec![row.get_false_predicate(), predicate![record_var[j] == b as i32]], tag).ok()?;
-                if c > 0 {
-                    error_terms.push(row.get_integer_variable().scaled(c as i32));
+                let sc = c / cost_div;
+                if sc > 0 {
+                    error_terms.push(row.get_integer_variable().scaled(i32::try_from(sc).ok()?));
                 }
                 chosen.push(row.get_true_predicate());
             }
             let outside = solver.new_literal();
-            error_terms.push(outside.get_integer_variable().scaled(penalty as i32));
+            error_terms.push(outside.get_integer_variable().scaled(i32::try_from(penalty).ok()?));
             chosen.push(outside.get_true_predicate());
             solver.add_clause(chosen, tag).ok()?;
             max_error += penalty;
         }
-        if max_error >= i32::MAX as i64 {
+        if max_error >= PUMPKIN_BUDGET {
             debug!("Neighbourhood objective could overflow i32 ({max_error}), skipping");
             return None;
         }
@@ -1326,7 +1511,11 @@ impl<'a> PairLns<'a> {
         let tag = solver.new_constraint_tag();
         solver.add_constraint(equals(error_terms, 0, tag)).post().ok()?;
 
-        let to_pumpkin = |caller: i64| (caller / Self::OUTSIDE_EPSILON) * penalty + caller % Self::OUTSIDE_EPSILON;
+        let to_pumpkin = |caller: i64| {
+            let rem = caller % Self::OUTSIDE_EPSILON;
+            let scaled_rem = (rem + cost_div - 1) / cost_div;
+            (caller / Self::OUTSIDE_EPSILON) * penalty + scaled_rem
+        };
         let mut brancher = solver.default_brancher();
         let mut resolver = ResolutionResolver::default();
         let mut termination = TimeBudget::starting_now(time_limit);
@@ -1336,7 +1525,7 @@ impl<'a> PairLns<'a> {
         loop {
             let assumptions: Vec<Predicate> = match bound {
                 Some(b) if b <= 0 => return best,
-                Some(b) => vec![predicate![total_error <= (b - 1) as i32]],
+                Some(b) => vec![predicate![total_error <= (b - 1).min(max_error) as i32]],
                 None => vec![],
             };
             match solver.satisfy_under_assumptions(&mut brancher, &mut termination, &mut resolver, &assumptions) {
@@ -1497,5 +1686,57 @@ mod tests {
         assert!(summary.output_is_consistent);
         assert_eq!(found.len(), 250, "single restart should reach target_outputs=250");
         assert!(!summary.pool_saturated);
+    }
+
+    #[test]
+    fn snap_translation_recovers_shifted_database() {
+        // 6x6 grid (0..=5)^2: 4 records at [(2,2), (3,2), (2,3), (4,3)], shifted start at +1 in x
+        let coords: Vec<Vec<i64>> = (0..6)
+            .flat_map(|x| (0..6).map(move |y| vec![x, y]))
+            .collect();
+        let flat = |x: i64, y: i64| x * 6 + y;
+        let truth = vec![flat(2, 2), flat(3, 2), flat(2, 3), flat(4, 3)];
+        let shifted = vec![flat(3, 2), flat(4, 2), flat(3, 3), flat(5, 3)];
+
+        let mut t1 = CpModel::new(None);
+        t1.num_vars = 4;
+        for (v, &tv) in truth.iter().enumerate() {
+            let mut vals = Vec::new();
+            let mut costs = Vec::new();
+            for p in 0..36i64 {
+                vals.push(vec![p]);
+                costs.push(if p == tv { 0 } else { 100 });
+            }
+            t1.table_constraints.push(TableConstraint { vars: vec![v], values: vals, costs });
+        }
+        let validator = |enc_pair: &[i64], proposed: &[i64]| -> (bool, f64) {
+            if proposed == enc_pair { (true, 0.0) } else { (true, 0.005) }
+        };
+        let lns = PairLns::new(&t1, truth.clone(), 35, &validator);
+        let coord_to_val: FxHashMap<&[i64], i64> =
+            coords.iter().enumerate().map(|(v, c)| (c.as_slice(), v as i64)).collect();
+        let snapped = lns.snap_translation(shifted, &coords, &coord_to_val);
+        assert_eq!(snapped, truth, "snap_translation should undo a global (+1, 0) grid shift");
+    }
+
+    #[test]
+    fn polish_repairs_t1_only_violation() {
+        // Record 0 starts at value 9, which is NOT in its t=1 table ({0}), while all pairs are valid.
+        let mut t1 = CpModel::new(None);
+        t1.num_vars = 4;
+        for v in 0..4 {
+            t1.table_constraints.push(TableConstraint {
+                vars: vec![v],
+                values: vec![vec![v as i64]],
+                costs: vec![0],
+            });
+        }
+        let enc = vec![0, 1, 2, 3];
+        let validator = |_enc_pair: &[i64], _proposed: &[i64]| -> (bool, f64) { (true, 0.0) };
+        let lns = PairLns::new(&t1, enc.clone(), 9, &validator);
+        let cfg = LnsConfig::default();
+        let (err, polished) = lns.polish(vec![9, 1, 2, 3], &cfg, Instant::now() + Duration::from_secs(5), 1);
+        assert_eq!(err, 0);
+        assert_eq!(polished, enc, "polish must target and repair t=1-only violations");
     }
 }

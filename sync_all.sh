@@ -58,8 +58,8 @@ if [[ "${SYNC_REMIN:-1}" != 0 ]]; then
       base=$(basename "$f")
       if [[ "$base" =~ ^(busstop|shopparis|cali|drink|highway|spitz)_prob[0-9.]+_(uniform|gaussian|beta)_(50x50_pad[0-9]+|50x50)(_results)?_(classic|even_less)\.json$ ]]; then
         db="${BASH_REMATCH[1]}"
-        grid="${BASH_REMATCH[4]}"
-        tag="${BASH_REMATCH[6]}"
+        grid="${BASH_REMATCH[3]}"
+        tag="${BASH_REMATCH[5]}"
         method="remin"
         [[ "$tag" == "even_less" ]] && method="even_less"
         dest_dir="databases/${grid}/${db}/${method}"

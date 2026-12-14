@@ -11,7 +11,7 @@
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
 #   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
-#   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05 0.3",
+#   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05",
 #                                     # same 4-run + merge pipeline and 30m -> 4h -> 4h schedule as clean 2D)
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
 #   NOISES="0.01 0.03 0.05" NOISE=only bash run_me.sh  # specific TV distances
@@ -26,7 +26,7 @@
 # seconds (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
 # (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A perfect noise config counts as done once
 # results_<name>_<dist>_p1_noise<tv>.json exists (it has no "lns" field, it is not a pair-LNS result).
-# Sampled noise configs (NOISE_PROBS < 1, default "0.05 0.3") use the exact same 4-run + merge pipeline
+# Sampled noise configs (NOISE_PROBS < 1, default "0.05"; 30% dropped 2026-12-13, 2D uses 1/2/3/5% only) use the exact same 4-run + merge pipeline
 # as regular 2D sampled runs: RUNS (4) independent runs in <grid>_run1..4/ aiming at 250 consistent DBs
 # each (30 min -> 4 h -> 4 h, --require-consistent, pool-saturation early stop), merged into <grid>/
 # via merge_runs.py --noise <tv>.
@@ -92,7 +92,7 @@ read -r -a NOISES_ARR <<< "${NOISES:-0.005 0.01 0.02 0.03 0.04 0.05}"   # same T
 NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt for p = 1 perfect noise; OOM doubles it (bigmem past NORMAL_MAX_GB)
 NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt for p = 1 perfect noise; TIMEOUT doubles it
 NOISE_CPUS="${NOISE_CPUS:-32}"
-read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-0.05 0.3}"   # <1: sampled (4 runs + merge, noise unknown); 1: perfect (noise bound known)
+read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-0.05}"   # <1: sampled (4 runs + merge, noise unknown); 1: perfect (noise bound known)
 PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks ~5-6 GB on 50x50_pad10)
 PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
 PERFECT_CPUS="${PERFECT_CPUS:-16}"

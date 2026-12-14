@@ -30,6 +30,51 @@
 set -uo pipefail
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
+usage() {
+    cat <<'EOF'
+Usage: bash delete_results.sh -n NAME -d DIST -p PROB [-g GRID] [-N] [-y] [--help]
+
+Permanently deletes LAMa sampled results (results_*.json, *_reconstruction.json, and any
+archive_* copies under databases/<grid>*/<name>/limits/) and resets run_me.sh's Slurm
+attempt history in logs/run_me/resets.tsv.
+Never touches baselines (even_less / remin / reminp) or noise runs (*_noise*).
+
+Options:
+  -n NAME   Dataset(s): drink, spitz, busstop, cali, highway, shopparis (or "all" for all 6)
+  -d DIST   Distribution(s): uniform, gaussian, beta, flat (or "all" for uniform,gaussian,beta)
+  -p PROB   Query percent/fraction: e.g. 5% or 0.05 (1 = perfect p1; "all" = all sampled p < 1)
+  -g GRID   Grid directory (default: 50x50_pad10)
+  -N        Dry run (list matching files without deleting anything)
+  -y        Skip confirmation prompt
+  -h, --help  Show this help message
+
+  Note: -n, -d, and -p accept comma/space-separated lists or repeated flags.
+
+Examples:
+  # Preview (dry run) deleting all gaussian & beta sampled results across all 6 datasets:
+  bash delete_results.sh -n all -d gaussian,beta -p all -N
+
+  # Actually delete all gaussian & beta sampled results (all datasets, all p < 1):
+  bash delete_results.sh -n all -d gaussian,beta -p all
+
+  # Delete all spitz uniform sampled results:
+  bash delete_results.sh -n spitz -d uniform -p all
+
+  # Delete only 5% shopparis gaussian and beta results:
+  bash delete_results.sh -n shopparis -d gaussian,beta -p 5%
+
+  # Delete 1% and 2% for busstop and cali on a different grid, without prompting:
+  bash delete_results.sh -n busstop,cali -d beta,gaussian -p 1%,2% -g 50x50 -y
+EOF
+}
+
+for arg in "$@"; do
+    if [[ "$arg" == "--help" ]]; then
+        usage
+        exit 0
+    fi
+done
+
 GRID=50x50_pad10; YES=""; DRY=""
 NAMES=(); DISTS=(); PROBS=()
 split() { tr ',' ' ' <<< "$1"; }
@@ -41,11 +86,15 @@ while getopts "n:d:p:g:yNh" opt; do
         g) GRID=$OPTARG ;;
         y) YES=1 ;;
         N) DRY=1 ;;
-        *) sed -n '2,25p' "$0"; exit 1 ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 1 ;;
     esac
 done
 if [[ ${#NAMES[@]} -eq 0 || ${#DISTS[@]} -eq 0 || ${#PROBS[@]} -eq 0 ]]; then
-    echo "need at least one -n NAME, -d DIST and -p PROB"; sed -n '2,25p' "$0"; exit 1
+    echo "Error: need at least one -n NAME, -d DIST and -p PROB" >&2
+    echo >&2
+    usage >&2
+    exit 1
 fi
 [[ " ${NAMES[*]} " == *" all "* ]] && NAMES=(drink spitz busstop cali highway shopparis)
 [[ " ${DISTS[*]} " == *" all "* ]] && DISTS=(uniform gaussian beta)

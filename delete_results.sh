@@ -12,7 +12,7 @@
 #   -d DIST   distribution(s): uniform gaussian beta flat; all = uniform gaussian beta
 #   -p PROB   query fraction(s): 0.2 or 20% (same thing). A plain 1 means p1 (the perfect, noiseless run).
 #             all = every sampled fraction found (p < 1, any value, e.g. also 0.03); never p1, never noise
-#   -g GRID   grid (default 50x50_pad10)
+#   -g GRID   grid (default 50x50, run_me.sh's GRID_2D)
 #   -y        no confirmation prompt
 #   -N        dry run: only list what would be deleted
 #
@@ -43,7 +43,7 @@ Options:
   -n NAME   Dataset(s): drink, spitz, busstop, cali, highway, shopparis (or "all" for all 6)
   -d DIST   Distribution(s): uniform, gaussian, beta, flat (or "all" for uniform,gaussian,beta)
   -p PROB   Query percent/fraction: e.g. 5% or 0.05 (1 = perfect p1; "all" = all sampled p < 1)
-  -g GRID   Grid directory (default: 50x50_pad10)
+  -g GRID   Grid directory (default: 50x50)
   -N        Dry run (list matching files without deleting anything)
   -y        Skip confirmation prompt
   -h, --help  Show this help message
@@ -75,7 +75,7 @@ for arg in "$@"; do
     fi
 done
 
-GRID=50x50_pad10; YES=""; DRY=""
+GRID=50x50; YES=""; DRY=""
 NAMES=(); DISTS=(); PROBS=()
 split() { tr ',' ' ' <<< "$1"; }
 while getopts "n:d:p:g:yNh" opt; do

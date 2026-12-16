@@ -1,10 +1,11 @@
 #!/bin/bash
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
-#   bash run_me.sh                    # 50x50_pad10 (70x70, --padding 10) sampled sweep: 6 datasets x 3 dists x 1,2,3,5% queries,
+#   bash run_me.sh                    # 50x50 (no padding) sampled sweep: 6 datasets x 3 dists x 1,2,3,5% queries,
 #                                     # RUNS = 4 runs per config (OUTPUTS/RUNS = 250 databases each) into
-#                                     # databases/50x50_pad10_run1..4/, merged (merge_runs.py) into databases/50x50_pad10/
-#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50_pad10/ (no merge)
+#                                     # databases/50x50_run1..4/, merged (merge_runs.py) into databases/50x50/
+#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50/ (no merge)
+#   GRID_2D=50x50_pad10 bash run_me.sh  # the padded grid (70x70, --padding 10, taken from the _pad<k> suffix)
 #   bash delete_results.sh -n busstop -d gaussian -p 5%    # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
@@ -20,6 +21,8 @@
 #                                     # perfect setting (p = 1.0, --lazy-pairs, single run straight into
 #                                     # <grid>/, no LNS / no _run1..4); MAX_SOLUTIONS caps huge spaces
 #                                     # (spitz flat) fairly across roots while rigid datasets stay exact
+#                                     # flat-distribution configs always use GRID_FLAT (default 50x50_pad10),
+#                                     # every other config GRID_2D (default 50x50)
 #
 # Perfect noise configs (NOISE_PROBS=1) use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
@@ -77,10 +80,16 @@
 set -uo pipefail
 
 # ---------------------------------------------------------------- sweep definition
-GRID_2D="${GRID_2D:-50x50_pad10}"
-if [[ -z "${PADDING_2D+x}" ]]; then
-    if [[ "$GRID_2D" =~ _pad([0-9]+)$ ]]; then PADDING_2D="${BASH_REMATCH[1]}"; else PADDING_2D=0; fi
-fi
+GRID_2D="${GRID_2D:-50x50}"
+# flat-distribution configs (the exact p = 1 flat runs) stay on the padded grid
+GRID_FLAT="${GRID_FLAT:-50x50_pad10}"
+# --padding of a 2D grid dir: PADDING_2D if set (GRID_2D only), else the _pad<k> suffix, else 0
+grid_padding() {
+    local g=${1%_run*}
+    if [[ "$g" == "$GRID_2D" && -n "${PADDING_2D:-}" ]]; then echo "$PADDING_2D"
+    elif [[ "$g" =~ _pad([0-9]+)$ ]]; then echo "${BASH_REMATCH[1]}"
+    else echo 0; fi
+}
 NAMES_2D=(drink spitz busstop cali highway shopparis)
 # (arrays get their own names: bash cannot export arrays, so reusing PROBS etc. lost them on the restart)
 read -r -a DISTS_ARR <<< "${DISTS:-uniform gaussian beta}"
@@ -145,22 +154,23 @@ rust_float() { awk -v x="$1" 'BEGIN { printf "%g", x + 0 }'; }
 # config line: key name dir dim dist prob default_mem_gb default_time_h cpus noise
 # (noise 0 = no noise; 2D sweep with RUNS > 1: one line per run, dir <grid>_run<k>, key ..._run<k>)
 configs() {
-    local names=("$@") n d p k z
+    local names=("$@") n d p k z g
     [[ ${#names[@]} -eq 0 ]] && names=("${NAMES_2D[@]}")
     if [[ -n "$NOISE" ]]; then
         for n in "${names[@]}"; do
             for d in "${DISTS_ARR[@]}"; do
+                g=$GRID_2D; [[ "$d" == flat ]] && g=$GRID_FLAT
                 for z in "${NOISES_ARR[@]}"; do
                     z=$(rust_float "$z")
                     for p in "${NOISE_PROBS_ARR[@]}"; do
                         p=$(rust_float "$p")
                         if [[ "$p" == 1 ]]; then
-                            echo "${n}_${d}_p1_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d 1 $NOISE_MEM_GB $NOISE_TIME_H $NOISE_CPUS $z"
+                            echo "${n}_${d}_p1_noise${z}@${g} $n ${g} 2 $d 1 $NOISE_MEM_GB $NOISE_TIME_H $NOISE_CPUS $z"
                         elif (( RUNS == 1 )); then
-                            echo "${n}_${d}_p${p}_noise${z}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                            echo "${n}_${d}_p${p}_noise${z}@${g} $n ${g} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
                         else
                             for k in $(seq 1 "$RUNS"); do
-                                echo "${n}_${d}_p${p}_noise${z}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
+                                echo "${n}_${d}_p${p}_noise${z}@${g}_run$k $n ${g}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D $z"
                             done
                         fi
                     done
@@ -171,18 +181,19 @@ configs() {
     fi
     for n in "${names[@]}"; do
         for d in "${DISTS_ARR[@]}"; do
+            g=$GRID_2D; [[ "$d" == flat ]] && g=$GRID_FLAT
             for p in "${PROBS_ARR[@]}"; do
                 p=$(rust_float "$p")
                 if [[ "$p" == 1 ]]; then
-                    echo "${n}_${d}_p1@${GRID_2D} $n ${GRID_2D} 2 $d 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
+                    echo "${n}_${d}_p1@${g} $n ${g} 2 $d 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
                     continue
                 fi
                 if (( RUNS == 1 )); then
-                    echo "${n}_${d}_p${p}@${GRID_2D} $n ${GRID_2D} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                    echo "${n}_${d}_p${p}@${g} $n ${g} 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
                     continue
                 fi
                 for k in $(seq 1 "$RUNS"); do
-                    echo "${n}_${d}_p${p}@${GRID_2D}_run$k $n ${GRID_2D}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
+                    echo "${n}_${d}_p${p}@${g}_run$k $n ${g}_run$k 2 $d $p $MEM_2D_GB $(time_2d "$n" "$p") $CPUS_2D 0"
                 done
             done
         done
@@ -520,7 +531,7 @@ main() {
         local outs=$OUTPUTS
         [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
         local pad=0
-        [[ "$dim" == 2 ]] && pad=$PADDING_2D
+        [[ "$dim" == 2 ]] && pad=$(grid_padding "$dir")
         local args
         if (( is_perfect )); then
             # perfect setting (noiseless or noisy): all queries, exact frequencies, no LNS
@@ -575,7 +586,7 @@ main() {
 
     # 6. merge every 2D config with no run queued and every run done or given up (at least one done)
     if (( ${#base_info[@]} > 0 )); then
-        [[ $mode == submit && -z "${DRY_RUN:-}" ]] && { echo; echo "== merging runs ($RUNS per config) into $GRID_2D"; }
+        [[ $mode == submit && -z "${DRY_RUN:-}" ]] && { echo; echo "== merging runs ($RUNS per config)"; }
         local b bname bbase bdim bdist bprob bnoise have
         for b in "${!base_info[@]}"; do
             read -r bname bbase bdim bdist bprob bnoise <<< "${base_info[$b]}"

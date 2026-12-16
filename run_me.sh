@@ -11,6 +11,7 @@
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
+#   AUTO_RESET=0 bash run_me.sh       # do NOT give 2D runs that gave up (no consistent DB) a fresh set of attempts
 #   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
 #   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05",
 #                                     # same 4-run + merge pipeline and 30m -> 4h -> 4h schedule as clean 2D)
@@ -56,7 +57,9 @@
 # attempt 1 gets TIME_2D_FIRST_H (0.5 h = 30 min), and retries get TIME_2D_RETRY_H (4 h), up to
 # MAX_INCONSISTENT_ATTEMPTS (3 = 30 min -> 4 h -> 4 h, then stop); every other failure (OOM, TIMEOUT, crash)
 # counts toward MAX_ATTEMPTS (4) = the first + 3 retries (slurm history since logs/run_me/since;
-# CANCELLED jobs are ignored; delete_results.sh resets the count). A run with any consistent result is done. Once no run of a config is queued and
+# CANCELLED jobs are ignored; delete_results.sh resets the count). A MANUAL run_me.sh (AUTO_RESET=1, default) resets
+# the exit-3 count of a 2D run that gave up on it with no result: it gets MAX_INCONSISTENT_ATTEMPTS more jobs, all at
+# TIME_2D_RETRY_H (logged in resets.tsv; self-resubmits never reset; AUTO_RESET=0 = keep giving up). A run with any consistent result is done. Once no run of a config is queued and
 # every run is done or gave up (at least one done), merge_runs.py combines them round-robin (deduplicated,
 # cut at OUTPUTS) into databases/<grid>/<name>/limits/, the place the plots read (it re-merges only when a
 # run result is newer than the merge). RUNS must be the same every time.
@@ -491,6 +494,17 @@ main() {
         read -r attempts last req lim peak okpeak n_inc n_oth oomreq <<< "$(history_of "$jn")"
         # 2D: exit-3 (inconsistent) jobs have their own cap; high-dim: every attempt counts toward MAX_ATTEMPTS
         [[ "$dim" != 2 ]] && { n_oth=$attempts; n_inc=0; }
+        # AUTO_RESET (default on): a MANUAL run_me.sh gives a 2D run that gave up on the exit-3 cap (no
+        # consistent DB, no result) a fresh MAX_INCONSISTENT_ATTEMPTS, all at TIME_2D_RETRY_H (the 30 min
+        # first try already failed). The reset line goes to resets.tsv only once the job is submitted. Never
+        # from a self-resubmitting job (RUN_ME_SELF_JOB), or a run that never converges would loop forever;
+        # never for the MAX_ATTEMPTS cap (OOM / TIMEOUT / crash: resetting would lose the memory history).
+        local reset_cap=0
+        if [[ "$dim" == 2 && -z "${RUN_ME_SELF_JOB:-}" && "${AUTO_RESET:-1}" != 0 ]] \
+            && (( n_inc >= MAX_INCONSISTENT_ATTEMPTS && n_oth < MAX_ATTEMPTS )) \
+            && awk -v p="$prob" 'BEGIN { exit !(p + 0 < 1) }'; then
+            reset_cap=1; n_inc=0; n_oth=0; attempts=0
+        fi
         if (( n_oth >= MAX_ATTEMPTS || n_inc >= MAX_INCONSISTENT_ATTEMPTS )); then
             n_giveup=$((n_giveup + 1))
             [[ -n "$bkey" ]] && run_gaveup[$bkey]=$(( run_gaveup[$bkey] + 1 ))
@@ -501,7 +515,7 @@ main() {
         awk -v p="$prob" 'BEGIN { exit !(p + 0 >= 1) }' && is_perfect=1
         # 2D sampled retry schedule: 1st attempt uses TIME_2D_FIRST_H (0.5 h = 30 min); after an
         # inconsistent exit (rc=3), retries step up to TIME_2D_RETRY_H (4 h), up to MAX_INCONSISTENT_ATTEMPTS (3)
-        if [[ "$dim" == 2 && -z "${TIME_2D_H:-}" ]] && (( !is_perfect && n_inc > 0 )); then
+        if [[ "$dim" == 2 && -z "${TIME_2D_H:-}" ]] && (( !is_perfect && (n_inc > 0 || reset_cap) )); then
             time="$TIME_2D_RETRY_H"
         fi
         # OOM doubles memory; TIMEOUT doubles the previous limit (never below the scheduled time)
@@ -558,7 +572,7 @@ main() {
             cp -n "$(recon_file "$key" "$name" "$dir" "$dim" "$dist" "$prob" "$noise")" "$old/" 2>/dev/null
         fi
 
-        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h, sym ${sym_s}s" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")"
+        local desc="${mem}G ${cpus}cpu ${time}h $part ($( (( is_perfect )) && echo "$lns_h" || echo "LNS ${lns_h}h, sym ${sym_s}s" ))$([[ $attempts -gt 0 ]] && echo ", attempt $((attempts + 1)) after $last")$([[ $rstate == inconsistent ]] && echo ", OVERWRITES an inconsistent result")$( (( reset_cap )) && echo ", attempt cap RESET (had given up after $MAX_INCONSISTENT_ATTEMPTS no-consistent-DB attempts)")"
         if [[ -n "${DRY_RUN:-}" ]]; then
             status_lines+=("WOULD    $key  $desc")
             [[ -n "$bkey" ]] && run_busy[$bkey]=1
@@ -569,13 +583,15 @@ main() {
         # failure; MAX_ATTEMPTS still caps it) or merges once every run is done. SELF_RESUBMIT=0: off
         local resub=""
         [[ "$dim" == 2 && "${SELF_RESUBMIT:-1}" != 0 ]] && resub=",LAMA_RESUBMIT=$name:$dist:$prob:$noise"
-        local jid
+        local jid reset_ts; reset_ts=$(date +%FT%T)
         jid=$(sbatch --parsable $dep --job-name="$jn" --partition="$part" --cpus-per-task="$cpus" --mem="${mem}G" \
             --time="$(fmt_slurm_time "$time")" \
             --output="$LOGDIR/%x_%j.out" --error="$LOGDIR/%x_%j.err" \
             --export=ALL,LAMA_ARGS="$args"$resub run_lama_one.slurm) || { status_lines+=("SUBMIT FAILED  $key"); continue; }
         n_sub=$((n_sub + 1))
         [[ -n "$bkey" ]] && run_busy[$bkey]=1
+        # attempt-cap reset: forget the jobs submitted before this one (same format as delete_results.sh)
+        (( reset_cap )) && printf '%s\t%s\n' "$jn" "$reset_ts" >> "$RESETS"
         # inconsistent result: delete it now (only once the job is submitted), so the new run overwrites it
         # instead of the Rust keep-better comparing against it or archiving one of the two
         if [[ "$rstate" == inconsistent ]]; then

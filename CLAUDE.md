@@ -242,9 +242,11 @@ whatever failed; it never deletes results. Since 2026-12-09 every 2D sampled con
 is queued and every run has a result or gave up; noise and high-dim configs are ONE run aiming at 1000. A run
 with a (consistent) pair-LNS result is DONE whatever its count; no result / inconsistent is resubmitted, at
 most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per run for OOM / TIMEOUT / crashes, and separately (2D only, since
-2026-12-10) MAX_INCONSISTENT_ATTEMPTS = 20 jobs that exited 3 (no consistent DB; sacct ExitCode, tsv column
+2026-12-10) MAX_INCONSISTENT_ATTEMPTS = 3 jobs (30 min -> 4 h -> 4 h, since 32d1fa3; was 20) that exited 3 (no consistent DB; sacct ExitCode, tsv column
 exit_code; a self-resubmitting job passes its own code as RUN_ME_SELF_RC) (counted from logs/run_me/since; delete_results.sh
-resets the count, `-n all -d all -p all` wipes every 2D sampled result). Since 2026-12-10 2D jobs resubmit
+resets the count, `-n all -d all -p all` wipes every 2D sampled result). Since 2026-12-16 a MANUAL run_me.sh
+(not a self-resubmit, AUTO_RESET=0 turns it off) resets that count for a 2D run that hit it with no result: a resets.tsv
+line is written once the new job is submitted, and it gets 3 more attempts, all at TIME_2D_RETRY_H (4 h). Since 2026-12-10 2D jobs resubmit
 THEMSELVES: run_me.sh passes LAMA_RESUBMIT=name:dist:prob:noise, and when the binary exits (3 = no consistent
 DB, or anything else) run_lama_one.slurm runs `NO_PULL=1 bash run_me.sh <name>` narrowed to that config with
 RUN_ME_SELF_JOB=<its job id> (excluded from the queued list), so the run is resubmitted (same sizing, same

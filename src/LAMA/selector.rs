@@ -89,30 +89,31 @@ impl<'a> Selector<'a> {
                 .progress_chars("=> "),
         );
 
+        let lower_points: Vec<Record> = domain_iter.collect();
         let processed_count = AtomicU64::new(0);
         let largest_rec_ref = &largest_rec;
         let processed_count_ref = &processed_count;
 
-        let pair_vec: Vec<DomPair> = domain_iter
-            .par_bridge()
+        // Deterministic parallel generation: `Vec::into_par_iter().flat_map(...).collect()`
+        // preserves exact lexicographic order of `(v, dv)` (matching REMIN's canonical query order),
+        // unlike `.par_bridge()`, which scrambled `pairs` across threads and washed out
+        // index-assigned Beta/Gaussian distributions toward Uniform.
+        let pair_vec: Vec<DomPair> = lower_points
+            .into_par_iter()
             .flat_map(|v| {
                 let dom_iter = v
                     .iter()
                     .zip(largest_rec_ref.iter())
                     .map(|(&v_val, &max_val)| v_val..=max_val)
                     .multi_cartesian_product();
-                let pb_inner = pb.clone();
-
-                dom_iter.par_bridge().map({
-                    let v_clone = v.clone();
-                    move |dv| {
-                        let count = processed_count_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                        if count % 10_000 == 0 {
-                            pb_inner.set_position(count);
-                        }
-                        (v_clone.clone(), dv)
-                    }
-                })
+                let inner: Vec<DomPair> = dom_iter.map(|dv| (v.clone(), dv)).collect();
+                let prev =
+                    processed_count_ref.fetch_add(inner.len() as u64, AtomicOrdering::Relaxed);
+                let next = prev + inner.len() as u64;
+                if prev / 10_000 != next / 10_000 {
+                    pb.set_position(next);
+                }
+                inner
             })
             .collect();
 
@@ -915,5 +916,18 @@ mod tests {
         serde_json::to_writer_pretty(writer, &all_results).expect("Failed to write JSON output");
 
         info!("Successfully wrote records to vc_bounds_results.json");
+    }
+
+    #[test]
+    fn get_dom_pairs_is_deterministic_lexicographic() {
+        let db: Box<dyn Searchable + Sync> = Box::new(testDB::new(2, 10, 35));
+        let p1 = Selector::get_dom_pairs(&db);
+        let p2 = Selector::get_dom_pairs(&db);
+        assert_eq!(p1.len(), 55 * 55);
+        assert_eq!(p1, p2, "get_dom_pairs must be deterministic across runs");
+        assert!(
+            p1.windows(2).all(|w| w[0] < w[1]),
+            "get_dom_pairs must be in strictly increasing canonical lexicographic order"
+        );
     }
 }

@@ -83,6 +83,8 @@ impl Solver {
         let all_solutions = if get_one {
             // Single thread, break on first result
             Self::solve_partition(model, largest_val_i32, None, true)
+        } else if model.max_solutions.is_some() {
+            model.solve(largest_enc_val, false).unwrap_or_default()
         } else {
             // Split the search space entirely by iterating the root variable across threads
             let root_domain: Vec<i32> = (0..=largest_val_i32).collect();

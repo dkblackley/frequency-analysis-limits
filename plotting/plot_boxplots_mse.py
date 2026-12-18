@@ -9,6 +9,15 @@ from globals_vars import FONT_SIZE, format_db_name, format_y_axis
 
 
 N_YTICKS = 4  # linear axis: 0, ..., largest whisker
+# Exact y-axis keys (MSE). The axis runs exactly from the first to the last key. None = choose from the data.
+#Y_TICKS = (0.04, 2, 100, 5000)
+# Y_TICKS = None
+Y_TICKS = (0, 325, 650, 975, 1300)
+# Per-dataset overrides of Y_TICKS (dataset name -> keys, or None = choose from the data).
+Y_TICKS_BY_DATASET = {
+    'spitz': (0, 500, 1000, 1500, 2000),
+}
+
 
 
 def _format_linear_tick(value, _pos):
@@ -21,9 +30,13 @@ def _format_linear_tick(value, _pos):
 
 
 def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_order, colors, labels,
-                      queries=(10.0, 20.0, 30.0), legend=None, tag="", log=False):
+                      queries=(10.0, 20.0, 30.0), legend=None, tag="", log=False, yticks="default"):
     """queries: query percents, one evenly spaced group each. legend: None = only for spitz (paper layout).
-    log: log-scale MSE axis (the old figure); default linear."""
+    log: log-scale MSE axis (the old figure); default linear.
+    yticks: exact y-axis keys; the axis stops exactly at min(yticks) and max(yticks) (anything outside is
+    clipped). None = keys chosen from the data. "default" = Y_TICKS_BY_DATASET[dataset], else Y_TICKS."""
+    if isinstance(yticks, str) and yticks == "default":
+        yticks = Y_TICKS_BY_DATASET.get(dataset, Y_TICKS)
     if not os.path.exists(json_path):
         print(f"[SKIP] Boxplot JSON not found: {json_path}")
         return
@@ -42,6 +55,7 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
     fig.set_layout_engine(None)
 
     y_top = 0.0
+    summary_rows = []  # (dist, query, method label, stats) for the text summary
     for ax, dist in zip(axes, distributions):
         data = db_data.get(dist, {})
 
@@ -57,6 +71,7 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
                 target_mses = next((mses for q, mses in method_runs if q == query), [])
 
                 if target_mses:
+                    summary_rows.append((dist, query, labels.get(method, method), _box_stats(target_mses)))
                     bp_data.append(target_mses)
                     # Shift the boxes slightly so they cluster around the main query tick mark
                     offset = (m_idx - (len(present) - 1) / 2) * 0.27
@@ -89,7 +104,7 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
                 # Keep the median line solid black
                 median.set_color(color)
 
-            if not log:  # top of the highest whisker (the largest 'tail'), shared y-axis
+            if not log and yticks is None:  # top of the highest whisker (the largest 'tail'), shared y-axis
                 caps = [y for cap in bps['caps'] for y in cap.get_ydata()]
                 if caps:
                     y_top = max(y_top, max(caps))
@@ -99,7 +114,7 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
         ax.set_xticklabels([f'{q:g}%' for q in queries], fontsize=FONT_SIZE - 10)
         ax.tick_params(axis='y', labelsize=FONT_SIZE - 10)
         pos = [v for mses in bp_data for v in mses if v > 0]
-        if pos and log:  # decades spanned by the data (an MSE of 0, an exact reconstruction, sits at the bottom)
+        if pos and log and yticks is None:  # decades spanned by the data (an MSE of 0, an exact reconstruction, sits at the bottom)
             lo, hi = int(np.floor(np.log10(min(pos)))), int(np.ceil(np.log10(max(pos))))
             ax.set_yticks([10.0 ** k for k in range(lo, hi + 1)])
             ax.set_ylim(10.0 ** lo / 2, 10.0 ** hi * 2)
@@ -111,7 +126,13 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
         if ax == axes[0]:
             ax.set_ylabel('MSE (log)' if log else 'MSE', fontsize=FONT_SIZE + 30)
 
-    if not log and y_top > 0:
+    if yticks is not None:  # fixed keys, axis exactly from the lowest to the highest key (shared y-axis)
+        for ax in axes:
+            ax.set_yticks(list(yticks))
+            ax.yaxis.set_major_formatter(FuncFormatter(format_y_axis if log else _format_linear_tick))
+            ax.minorticks_off()
+        axes[0].set_ylim(min(yticks), max(yticks))
+    elif not log and y_top > 0:
         # 0 sits exactly on the bottom of the axes; the top tick is the largest whisker, with a little headroom
         # even step rounded up to a multiple of 10, so every key is a round number and the top key is just
         # above the largest whisker
@@ -143,3 +164,36 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
     filename = f'{dataset}{tag}_mse_distribution_boxplot.pdf'
     plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
     plt.close(fig)
+
+    axis_top = max(yticks) if yticks is not None and not log else None
+    print(_format_summary(dataset, tag, summary_rows, axis_top))
+
+
+def _box_stats(values):
+    """The numbers one box shows (matplotlib's defaults: whiskers at the furthest point within 1.5 IQR)."""
+    v = np.asarray(values, dtype=float)
+    q1, med, q3 = np.percentile(v, [25, 50, 75])
+    iqr = q3 - q1
+    lo = v[v >= q1 - 1.5 * iqr].min()
+    hi = v[v <= q3 + 1.5 * iqr].max()
+    return dict(q1=q1, median=med, q3=q3, whisker_lo=lo, whisker_hi=hi, values=v)
+
+
+def _format_summary(dataset, tag, rows, axis_top):
+    """One plain-text table per plot: a row per (distribution, query %, method) box."""
+    def g(x):  # plain numbers: whole numbers from 100 up, else 3 significant figures
+        return f"{x:.0f}" if abs(x) >= 100 else f"{x:.3g}"
+
+    header = ["Dist", "Query", "Method", "Median", "Box Q1-Q3", "Whiskers"] + (["Cut off"] if axis_top else [])
+    table = [header]
+    for dist, query, method, s in rows:
+        row = [dist, f"{query:g}%", method, g(s['median']), f"{g(s['q1'])}-{g(s['q3'])}",
+               f"{g(s['whisker_lo'])}-{g(s['whisker_hi'])}"]
+        if axis_top:  # values above the top of the y-axis (not visible in the figure)
+            row.append(str(int((s['values'] > axis_top).sum())))
+        table.append(row)
+    widths = [max(len(r[i]) for r in table) for i in range(len(header))]
+    lines = [f"\nMSE box plot: {format_db_name(dataset)}{tag}"
+             + (f" (y-axis 0-{g(axis_top)})" if axis_top else "")]
+    lines += ["  ".join(c.ljust(w) for c, w in zip(r, widths)) for r in table]
+    return "\n".join(lines)

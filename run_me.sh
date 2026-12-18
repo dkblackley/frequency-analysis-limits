@@ -2,9 +2,10 @@
 # run_me.sh: run this on hopper after every fix. It never deletes results.
 #
 #   bash run_me.sh                    # 50x50 (no padding) sampled sweep: 6 datasets x 3 dists x 1,2,3,5% queries,
-#                                     # RUNS = 4 runs per config (OUTPUTS/RUNS = 250 databases each) into
+#                                     # ONE run per config (RUNS = 1, default since 2026-12-16) aiming at OUTPUTS
+#                                     # (1000) databases, straight into databases/50x50/ (no merge)
+#   RUNS=4 bash run_me.sh             # the old 4-run pipeline: OUTPUTS/RUNS = 250 databases each into
 #                                     # databases/50x50_run1..4/, merged (merge_runs.py) into databases/50x50/
-#   RUNS=1 bash run_me.sh             # one run per 2D config straight into databases/50x50/ (no merge)
 #   GRID_2D=50x50_pad10 bash run_me.sh  # the padded grid (70x70, --padding 10, taken from the _pad<k> suffix)
 #   bash delete_results.sh -n busstop -d gaussian -p 5%    # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
@@ -14,7 +15,7 @@
 #   AUTO_RESET=0 bash run_me.sh       # do NOT give 2D runs that gave up (no consistent DB) a fresh set of attempts
 #   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
 #   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05",
-#                                     # same 4-run + merge pipeline and 30m -> 4h -> 4h schedule as clean 2D)
+#                                     # same RUNS pipeline and 30m -> 4h -> 4h schedule as clean 2D)
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
 #   NOISES="0.01 0.03 0.05" NOISE=only bash run_me.sh  # specific TV distances
 #   NOISE=only NOISE_PROBS=1 bash run_me.sh            # perfect-setting noise sweep (p = 1.0, --lazy-pairs)
@@ -30,10 +31,10 @@
 # seconds (Nov 19); --lazy-pairs checks pairs on demand instead and gives the same databases
 # (test perfect_lazy_pairs_match_tables). Many databases can still make the final solve large. A perfect noise config counts as done once
 # results_<name>_<dist>_p1_noise<tv>.json exists (it has no "lns" field, it is not a pair-LNS result).
-# Sampled noise configs (NOISE_PROBS < 1, default "0.05"; 30% dropped 2026-12-13, 2D uses 1/2/3/5% only) use the exact same 4-run + merge pipeline
-# as regular 2D sampled runs: RUNS (4) independent runs in <grid>_run1..4/ aiming at 250 consistent DBs
-# each (30 min -> 4 h -> 4 h, --require-consistent, pool-saturation early stop), merged into <grid>/
-# via merge_runs.py --noise <tv>.
+# Sampled noise configs (NOISE_PROBS < 1, default "0.05"; 30% dropped 2026-12-13, 2D uses 1/2/3/5% only) use the exact same
+# pipeline as regular 2D sampled runs: by default (RUNS = 1) one run into <grid>/ aiming at OUTPUTS consistent DBs
+# (30 min -> 4 h -> 4 h, --require-consistent, pool-saturation early stop); with RUNS > 1, RUNS runs in
+# <grid>_run1..RUNS/ aiming at OUTPUTS/RUNS each, merged into <grid>/ via merge_runs.py --noise <tv>.
 #
 # What it does, in order:
 #   1. git pull --ff-only (NO_PULL=1 skips it); if this script changed, it restarts itself
@@ -48,9 +49,12 @@
 #      First attempts ask small (16 GB, 30 min for 2D, see time_2d) so they start quickly.
 #   6. merges the runs of every 2D config whose runs are all finished (merge_runs.py) into <grid>/
 #   7. prints the status table
-# 2D sampled sweep (clean and sampled TV noise): RUNS (4) independent runs per config, each in
+# 2D sampled sweep (clean and sampled TV noise): RUNS = 1 (default since 2026-12-16): one run per config straight
+# into databases/<grid>/, aiming at OUTPUTS (1000) databases, same --require-consistent / retry rules as below
+# (a run that stops early with fewer, e.g. a saturated pool, is done). With RUNS > 1 (the pre-2026-12-16 default
+# was 4): RUNS independent runs per config, each in
 # databases/<grid>_run<k>/ (input symlinked from <grid>/; the Rust binary auto-creates <grid>/<name>/<name>.json
-# from 50x50/ if missing), each aiming at OUTPUTS/RUNS (250) databases and
+# from 50x50/ if missing), each aiming at OUTPUTS/RUNS databases and
 # run with --require-consistent: a run stops early if its consistent pool saturates (outputs whatever >= 1
 # consistent DBs it found and does not resubmit); a run that finds no fully consistent database writes NOTHING
 # (it reruns the pipeline with a new query sample while time is left, then exits 3 = FAILED) and is resubmitted:
@@ -116,7 +120,8 @@ MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.
 CPUS_2D="${CPUS_2D:-16}"
 MEM_2D_GB="${MEM_2D_GB:-16}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
-RUNS="${RUNS:-4}"            # independent runs per 2D sampled config (merged); 1 = single run into <grid>/
+RUNS="${RUNS:-1}"            # runs per 2D sampled config; 1 (default since 2026-12-16) = single run into <grid>/,
+                             # > 1 = runs in <grid>_run<k>/ merged into <grid>/ (was 4)
 (( RUNS < 1 )) && RUNS=1
 NORMAL_MAX_GB=170      # normal nodes have 180 GB; above this go to bigmem
 BIGMEM_MAX_GB=1000

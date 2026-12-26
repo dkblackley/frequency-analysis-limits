@@ -10,6 +10,9 @@
 #   bash delete_results.sh -n busstop -d gaussian -p 5%    # wipe one config's LAMa results to rerun it
 #   bash run_me.sh drink spitz        # only these datasets
 #   HIGHDIM=1 bash run_me.sh          # also the high-dim runs (nh 16x16x14, grid 2D..6D; gaussian, 30%)
+#   HIGHDIM_ONLY=nh HIGHDIM_DISTS="uniform gaussian beta" HIGHDIM_PROBS="0.01 0.02 0.05" bash run_me.sh
+#                                     # ONLY these high-dim configs (no 2D sweep): HIGHDIM_ONLY = key prefixes
+#                                     # (nh, grid2d ... grid6d), HIGHDIM_DISTS = several distributions
 #   bash run_me.sh status             # only refresh logs/resource_usage.tsv and print where every run is
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
 #   AUTO_RESET=0 bash run_me.sh       # do NOT give 2D runs that gave up (no consistent DB) a fresh set of attempts
@@ -104,9 +107,16 @@ grid_padding() {
 NAMES_2D=(drink spitz busstop cali highway shopparis)
 # (arrays get their own names: bash cannot export arrays, so reusing PROBS etc. lost them on the restart)
 read -r -a DISTS_ARR <<< "${DISTS:-uniform gaussian beta}"
-read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.03 0.05}"
-HIGHDIM_DIST="${HIGHDIM_DIST:-gaussian}"
-read -r -a HIGHDIM_PROBS_ARR <<< "${HIGHDIM_PROBS:-0.3}"
+read -r -a PROBS_ARR <<< "${PROBS:-0.01 0.02 0.05}"
+if [[ -n "${HIGHDIM_DISTS:-}" ]]; then
+    read -r -a HIGHDIM_DISTS_ARR <<< "$HIGHDIM_DISTS"
+elif [[ -n "${HIGHDIM_DIST:-}" ]]; then
+    read -r -a HIGHDIM_DISTS_ARR <<< "$HIGHDIM_DIST"
+else
+    HIGHDIM_DISTS_ARR=(uniform gaussian beta)
+fi
+read -r -a HIGHDIM_ONLY_ARR <<< "${HIGHDIM_ONLY:-}"   # non-empty: only high-dim configs whose key starts with one of these
+read -r -a HIGHDIM_PROBS_ARR <<< "${HIGHDIM_PROBS:-0.01 0.02 0.05}"
 NOISE="${NOISE:-}"           # 1: add the TV-noise sweep, only: nothing else
 read -r -a NOISES_ARR <<< "${NOISES:-0.005 0.01 0.02 0.03 0.04 0.05}"   # same TV distances as the 15x15 table
 NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt for p = 1 perfect noise; OOM doubles it (bigmem past NORMAL_MAX_GB)
@@ -117,16 +127,16 @@ PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks
 PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
 PERFECT_CPUS="${PERFECT_CPUS:-16}"
 MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.0) cap (0 = unlimited)
-# OR-Tools start for sampled runs (--ortools-start, since 2026-12-26): on if OR-Tools is installed at ORTOOLS_DIR
+# OR-Tools sparse-backbone 2-step optimize-then-enumerate (--ortools-start, Bernstein + 1k outputs by default): on if OR-Tools is installed at ORTOOLS_DIR
 ORTOOLS_DIR="${ORTOOLS_DIR:-/scratch/dblackle/ortools}"
 ORTOOLS_START="${ORTOOLS_START:-1}"
 [[ -f "$ORTOOLS_DIR/include/ortools/sat/cp_model.h" ]] || ORTOOLS_START=0
 
 # ---------------------------------------------------------------- resources
-# Measured: Spitz 50x50_pad10 (70x70, 6.18M queries) peaks at 5.9 GB, nearly all of it the query
-# distribution (same for every dataset). Ask small (16 GB) so jobs start fast: an OOM doubles it.
+# Measured: 50x50 base is ~3-10 GB; with OR-Tools Bernstein k=8 3-col opt, even highway/shopparis/
+# busstop/cali at 1% uniform need ~5.6-7.6 GB for tables (+ base). Ask 24G so opt fits on attempt 1.
 CPUS_2D="${CPUS_2D:-16}"
-MEM_2D_GB="${MEM_2D_GB:-16}"
+MEM_2D_GB="${MEM_2D_GB:-24}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
 RUNS="${RUNS:-1}"            # runs per 2D sampled config; 1 (default since 2026-12-16) = single run into <grid>/,
                              # > 1 = runs in <grid>_run<k>/ merged into <grid>/ (was 4)
@@ -172,6 +182,12 @@ rust_float() { awk -v x="$1" 'BEGIN { printf "%g", x + 0 }'; }
 configs() {
     local names=("$@") n d p k z g
     [[ ${#names[@]} -eq 0 ]] && names=("${NAMES_2D[@]}")
+    if (( ${#HIGHDIM_ONLY_ARR[@]} > 0 )); then
+        highdim_configs | while read -r line; do
+            for k in "${HIGHDIM_ONLY_ARR[@]}"; do [[ "$line" == "$k"* ]] && { echo "$line"; break; }; done
+        done
+        return
+    fi
     if [[ -n "$NOISE" ]]; then
         for n in "${names[@]}"; do
             for d in "${DISTS_ARR[@]}"; do
@@ -214,24 +230,51 @@ configs() {
             done
         done
     done
-    if [[ "${HIGHDIM:-0}" == 1 ]]; then
+    [[ "${HIGHDIM:-0}" == 1 ]] && highdim_configs
+}
+
+# high-dim config lines (nh 16x16x14, grid 2D..6D) for every HIGHDIM_DISTS x HIGHDIM_PROBS
+highdim_configs() {
+    local p hd
+    for hd in "${HIGHDIM_DISTS_ARR[@]}"; do
         for p in "${HIGHDIM_PROBS_ARR[@]}"; do
-            # 4D: 48 GB so the OR-Tools start's pair tables fit (1.2e8 rows at 30%; with 8 GB it falls back to Pumpkin)
-            # nh/grid <=5D: the query distribution is <= 4M queries, a few GB. 6D is 86M queries (old runs
-            # needed hundreds of GB just for that), and its search is likely too slow to converge in time.
-            # times from the 2026-11-17 runs: nh used all of 12 h, 4D all of 4 h (367 of 1000 outputs),
-            # 2D/3D finished in minutes; 5D/6D never got past the start solve
-            echo "nh_${HIGHDIM_DIST}_p${p}@16x16x14 nh 16x16x14 3 $HIGHDIM_DIST $p 16 24 32 0"
+            # Measured backbone sizes (Bernstein k=8 + chunked OR-Tools presolve):
+            #   nh (3D, n=1349): 1.5M-15.5M rows (0.8-8.5 GB opt + ~6 GB base) -> 32G / 4h / 16cpu (normal)
+            #   grid2d (n=11): tiny -> 8G / 0.5h / 8cpu (normal)
+            #   grid3d (n=65): up to ~11 GB 3-col opt at 1% unif -> 16G / 1h / 16cpu (normal)
+            #   grid4d (n=443): 5% shrinks 26x via chunked presolve (~0.15 GB) -> 16G/2h;
+            #                   2% feas ~12 GB -> 48G/4h; 1% feas ~19 GB -> 64G/6h (all normal!)
+            #   grid5d (n=2679): 5%/2% opt ~23-29 GB + ~15 GB base -> 80G/12h;
+            #                    1% feas ~35 GB + ~15 GB base -> 128G/16h (all normal!)
+            #   grid6d (n=16308): base query dist + FreqTables 220-400 GB on hopper -> 512G/48h/48cpu (bigmem)
+            echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 32 4 16 0"
             local dim dir
             for dim in 2 3 4 5 6; do
                 dir=$(printf '6%.0s' $(seq 1 "$dim") | sed 's/./&x/g; s/x$//')
-                if [[ $dim -le 3 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 8 4 16 0"
-                elif [[ $dim -eq 4 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 48 12 16 0"
-                elif [[ $dim -eq 5 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 32 24 32 0"
-                else echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 600 48 48 0"; fi
+                if [[ $dim -eq 2 ]]; then
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 8 0.5 8 0"
+                elif [[ $dim -eq 3 ]]; then
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 1 16 0"
+                elif [[ $dim -eq 4 ]]; then
+                    if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.05) }'; then
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 2 16 0"
+                    elif awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 48 4 16 0"
+                    else
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 64 6 16 0"
+                    fi
+                elif [[ $dim -eq 5 ]]; then
+                    if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 80 12 32 0"
+                    else
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 128 16 32 0"
+                    fi
+                else
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 512 48 48 0"
+                fi
             done
         done
-    fi
+    done
 }
 
 # time limit (h), sized to how long a run takes to reach a CONSISTENT database, so stalled runs fail and are
@@ -574,8 +617,11 @@ main() {
             [[ "$dim" == 2 ]] && args+=" --require-consistent"
             # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
             [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
-            # the first database from OR-Tools CP-SAT at a tightened epsilon (falls back to Pumpkin by itself)
-            [[ "$ORTOOLS_START" != 0 ]] && args+=" --ortools-start"
+            # OR-Tools CP-SAT sparse-backbone + chunked presolve + 2-step opt-then-enumerate (falls back to Pumpkin)
+            if [[ "$ORTOOLS_START" != 0 ]]; then
+                args+=" --ortools-start"
+                (( dim >= 4 )) && args+=" --ortools-secs 3600"
+            fi
             # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
             [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
         fi

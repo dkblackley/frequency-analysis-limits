@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 mod ortools_start;
 
 pub type Validator<'a> = dyn Fn(&[i64], &[i64]) -> (bool, f64) + Sync + 'a;
+pub type ObservedFn<'a> = dyn Fn(&[i64]) -> f64 + Sync + 'a;
 
 /// Search budget. Defaults match `CpModel::sampled_reconstructions`.
 #[derive(Clone, Debug)]
@@ -93,23 +94,33 @@ pub struct LnsConfig {
     pub elite_every: usize,
     /// Phase 1: fill the freed records beyond the violated pair with records that are themselves in a
     /// pair outside epsilon with one of the two (then any violated record, then random), instead of
-    /// random records. false = random (the behaviour before 2026-12-25).
+    /// random records. Opt-in (--lns-related-fill): on the tight 2D datasets (few free cells) restarts got
+    /// stuck 1-9 pairs short with it (hopper, Dec 25: 1-5 of 6 runs per dataset missed consistency in 60 s,
+    /// none without it); on the 6x6x6 grid (many free cells) it was the fastest. false = random.
     pub related_fill: bool,
     /// Epsilon of validate (for the OR-Tools start's tightened levels; 0 = unknown)
     pub eps: f64,
+    /// Number of sampled queries `m` (for Bernstein per-pair/record scaling in OR-Tools; 0 = unknown)
+    pub num_queries: usize,
     /// Start from OR-Tools CP-SAT instead of Pumpkin (--ortools-start, needs `--features ortools`; see
     /// ortools_start.rs). Falls back to the Pumpkin start if CP-SAT finds nothing
     pub ortools_start: bool,
-    /// Tightness levels f (ascending): the first with a database whose every record and pair is within
-    /// f x eps is the start
+    /// Use Bernstein variance-scaled tightness caps (`z * sqrt(p*(1-p)/m) + z^2/m`) instead of flat
+    /// `f * eps` levels. Default on; `--no-ortools-bernstein` disables it.
+    pub ortools_bernstein: bool,
+    /// Bernstein z-score ladder (ascending; `f64::INFINITY` = exact full `eps`)
+    pub ortools_z_levels: Vec<f64>,
+    /// Flat tightness levels f (ascending) used when `ortools_bernstein` is false
     pub ortools_levels: Vec<f64>,
+    /// Sparse backbone degree `K` (MWST union top-K highest observed-probability pairs per record)
+    pub ortools_backbone_k: usize,
     /// Wall-clock budget of the OR-Tools start (all levels), and of one level
     pub ortools_secs: f64,
     pub ortools_level_secs: f64,
-    /// Then minimise the (rounded) error with CP-SAT for this long over the databases within
-    /// min(1, f x ortools_opt_widen) x eps, hinted with the start (0 = off)
+    /// 2-step optimize-then-enumerate budget in seconds (0 = skip opt and enumerate feasibility directly)
     pub ortools_opt_secs: f64,
-    pub ortools_opt_widen: f64,
+    /// Upper bound multiplier on rounded optimal cost when enumerating near-optimal DBs (default 1.15)
+    pub ortools_opt_margin: f64,
 }
 
 impl Default for LnsConfig {
@@ -133,14 +144,18 @@ impl Default for LnsConfig {
             pool_stall_secs: 120.0,
             pool_stall_restarts: 8,
             elite_every: 100,
-            related_fill: true,
+            related_fill: false,
             eps: 0.0,
+            num_queries: 0,
             ortools_start: false,
+            ortools_bernstein: true,
+            ortools_z_levels: vec![1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 7.0, f64::INFINITY],
             ortools_levels: vec![0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.65, 0.8, 1.0],
+            ortools_backbone_k: 8,
             ortools_secs: 900.0,
             ortools_level_secs: 300.0,
-            ortools_opt_secs: 0.0,
-            ortools_opt_widen: 1.5,
+            ortools_opt_secs: 120.0,
+            ortools_opt_margin: 1.15,
         }
     }
 }
@@ -236,6 +251,7 @@ pub struct PairLns<'a> {
     candidates: Vec<Vec<i64>>,
     t1_cost: Vec<FxHashMap<i64, i64>>,
     validate: &'a Validator<'a>,
+    observed: Option<&'a ObservedFn<'a>>,
 }
 
 impl<'a> PairLns<'a> {
@@ -265,7 +281,18 @@ impl<'a> PairLns<'a> {
             candidates[var].sort_unstable();
             candidates[var].dedup();
         }
-        Self { n, enc: enc_of_var, candidates, t1_cost, validate }
+        Self { n, enc: enc_of_var, candidates, t1_cost, validate, observed: None }
+    }
+
+    /// Attach observed enclosing-probability lookup (enables sparse backbone + Bernstein scaling in OR-Tools).
+    pub fn with_observed(mut self, observed: &'a ObservedFn<'a>) -> Self {
+        self.observed = Some(observed);
+        self
+    }
+
+    #[cfg_attr(not(feature = "ortools"), allow(dead_code))]
+    pub(super) fn obs_prob(&self, enc_tuple: &[i64]) -> Option<f64> {
+        self.observed.map(|f| f(enc_tuple))
     }
 
     fn cost_of(err: f64) -> i64 {
@@ -392,6 +419,28 @@ impl<'a> PairLns<'a> {
             summary.true_db_pairs_outside, summary.true_db_t1_missing, true_err
         );
 
+        // 0. OR-Tools sparse-backbone 2-step optimize-then-enumerate (--ortools-start, --features ortools).
+        // Returns distinct globally epsilon-consistent DBs sorted by exact total error; if it returns any,
+        // skip Pumpkin Phase 1/2 LNS completely (still running pick_symmetry if enabled).
+        if let Some(mut out) = self.ortools_start(cfg, &mut summary) {
+            summary.first_consistent_secs = Some(started.elapsed().as_secs_f64());
+            summary.output_is_consistent = true;
+            summary.fully_consistent = out.len();
+            summary.best_total_error = out[0].total_error;
+            summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
+            if !cfg.value_symmetries.is_empty() && !out.is_empty() {
+                out = self.pick_symmetry(out, cfg, &mut summary);
+                summary.output_is_consistent = out[0].total_error < Self::OUTSIDE_EPSILON;
+                summary.best_total_error = out[0].total_error;
+                summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
+            }
+            summary.returned = out.len();
+            summary.true_db_in_output = out.iter().any(|r| r.assignment == truth);
+            summary.lns_seconds = started.elapsed().as_secs_f64();
+            info!("Pair LNS (OR-Tools): {summary:?}");
+            return (out, summary);
+        }
+
         // 1. LAMa t = 1 step, shared by every restart.
         self.log_start_diagnostics(summary.true_db_t1_missing == 0);
         let start_solve = Instant::now();
@@ -401,10 +450,7 @@ impl<'a> PairLns<'a> {
         // a Pumpkin all-different-only solve (no objective) with the rest of --start-secs (at least 60 s).
         // Highway: the objective solve found nothing in 900 s although the problem is easy (see diagnostics).
         let first_secs = cfg.start_secs.min(60.0);
-        let start_values = if let Some(a) = self.ortools_start(cfg, &mut summary) {
-            Some(a.into_iter().enumerate().collect::<Vec<(usize, i64)>>())
-        } else {
-            self
+        let start_values = self
             .solve_neighbourhood(&all, &empty, None, Duration::from_secs_f64(first_secs), cfg.max_rows_per_pair, true)
             .or_else(|| {
                 let rest = (cfg.start_secs - first_secs).max(60.0);
@@ -416,8 +462,7 @@ impl<'a> PairLns<'a> {
                     None => warn!("t = 1 start: all-different-only solve found nothing in {:.1}s", t.elapsed().as_secs_f64()),
                 }
                 found
-            })
-        };
+            });
         let Some(start_values) = start_values
         else {
             // The caller restarts the whole pipeline (new query sample) when this is set
@@ -953,7 +998,7 @@ impl<'a> PairLns<'a> {
     /// Without the `ortools` feature there is no OR-Tools start (main.rs refuses --ortools-start then)
     #[cfg(not(feature = "ortools"))]
     #[allow(clippy::unused_self)]
-    fn ortools_start(&self, _cfg: &LnsConfig, _summary: &mut LnsSummary) -> Option<Vec<i64>> {
+    fn ortools_start(&self, _cfg: &LnsConfig, _summary: &mut LnsSummary) -> Option<Vec<ScoredReconstruction>> {
         None
     }
 
@@ -1487,13 +1532,11 @@ impl<'a> PairLns<'a> {
         max_rows_per_pair: usize,
         t1_only: bool,
     ) -> Option<Vec<(usize, i64)>> {
-        let mut solver = PumpkinSolver::default();
         let freed_set: HashSet<usize> = freed.iter().copied().collect();
         let taken: HashSet<i64> = (0..self.n).filter(|v| !freed_set.contains(v)).map(|v| assignment[v]).collect();
 
         // Domains: t = 1 candidates (plus the current value) minus values fixed records hold.
         let mut domain_of: FxHashMap<usize, Vec<i64>> = FxHashMap::default();
-        let mut record_var: FxHashMap<usize, DomainId> = FxHashMap::default();
         for &v in freed {
             let mut d: Vec<i64> = self.candidates[v].iter().copied().filter(|x| !taken.contains(x)).collect();
             if assignment[v] >= 0 {
@@ -1504,27 +1547,30 @@ impl<'a> PairLns<'a> {
             if d.is_empty() {
                 return None;
             }
-            record_var.insert(v, solver.new_sparse_integer(d.iter().map(|&x| x as i32).collect::<Vec<_>>()));
             domain_of.insert(v, d);
         }
-        let tag = solver.new_constraint_tag();
-        solver
-            .add_constraint(all_different(freed.iter().map(|v| record_var[v]).collect::<Vec<_>>(), tag))
-            .post()
-            .ok()?;
 
         // Per freed record and value: t = 1 cost + every pair with a FIXED record (None = outside).
-        let mut value_terms: Vec<(usize, i64, i64, usize)> = Vec::new(); // (var, value, in-eps cost, #outside)
-        let mut max_cost: i64 = 0;
+        // With `error_before` and `!t1_only`, prune provably non-improving candidates BEFORE building
+        // free-free pair rows or instantiating Pumpkin solver variables.
+        let prune_bound = if !t1_only { error_before } else { None };
+        let max_viol = prune_bound.map(|b| (b / Self::OUTSIDE_EPSILON).max(0) as usize);
+        let before_rem = prune_bound.map(|b| b % Self::OUTSIDE_EPSILON);
+
+        let mut per_var_terms: Vec<Vec<(i64, i64, usize)>> = Vec::with_capacity(freed.len());
         for &v in freed {
+            let mut kept: Vec<(i64, i64, usize)> = Vec::with_capacity(domain_of[&v].len());
             for &a in &domain_of[&v] {
                 let (mut cost, mut outside) = match self.t1_cost[v].get(&a) {
-                    Some(&c) => {
-                        max_cost = max_cost.max(c);
-                        (c, 0usize)
-                    }
+                    Some(&c) => (c, 0usize),
                     None => (0, 1usize),
                 };
+                let mut aborted = false;
+                if let (Some(mv), Some(br)) = (max_viol, before_rem) {
+                    if outside > mv || (mv == 0 && cost >= br) {
+                        continue;
+                    }
+                }
                 if !t1_only {
                     for u in 0..self.n {
                         if u == v || freed_set.contains(&u) {
@@ -1532,14 +1578,75 @@ impl<'a> PairLns<'a> {
                         }
                         let (i, j, x, y) = if v < u { (v, u, a, assignment[u]) } else { (u, v, assignment[u], a) };
                         match self.pair_cost(i, j, x, y) {
-                            Some(c) => {
-                                max_cost = max_cost.max(c);
-                                cost += c;
-                            }
+                            Some(c) => cost += c,
                             None => outside += 1,
+                        }
+                        if let (Some(mv), Some(br)) = (max_viol, before_rem) {
+                            if outside > mv || (mv == 0 && cost >= br) {
+                                aborted = true;
+                                break;
+                            }
                         }
                     }
                 }
+                if !aborted {
+                    kept.push((a, cost, outside));
+                }
+            }
+            if kept.is_empty() {
+                return None;
+            }
+            per_var_terms.push(kept);
+        }
+
+        let mut total_min_out_eq_max = false;
+        if let (Some(mv), Some(br)) = (max_viol, before_rem) {
+            let min_out: Vec<usize> = per_var_terms
+                .iter()
+                .map(|terms| terms.iter().map(|t| t.2).min().unwrap_or(usize::MAX))
+                .collect();
+            let total_min_out: usize = min_out.iter().sum();
+            if total_min_out > mv {
+                return None;
+            }
+            total_min_out_eq_max = total_min_out == mv;
+            let min_cost_at_min: Vec<i64> = if total_min_out_eq_max {
+                per_var_terms
+                    .iter()
+                    .zip(&min_out)
+                    .map(|(terms, &mo)| {
+                        terms.iter().filter(|t| t.2 == mo).map(|t| t.1).min().unwrap_or(i64::MAX)
+                    })
+                    .collect()
+            } else {
+                vec![0; freed.len()]
+            };
+            let total_min_cost: i64 = min_cost_at_min.iter().sum();
+            if total_min_out_eq_max && total_min_cost >= br {
+                return None;
+            }
+            for (idx, &v) in freed.iter().enumerate() {
+                let allow_out = mv - (total_min_out - min_out[idx]);
+                let allow_cost = if total_min_out_eq_max {
+                    br - (total_min_cost - min_cost_at_min[idx])
+                } else {
+                    i64::MAX
+                };
+                per_var_terms[idx].retain(|&(_, cost, outside)| {
+                    outside <= allow_out && (!total_min_out_eq_max || cost < allow_cost)
+                });
+                if per_var_terms[idx].is_empty() {
+                    return None;
+                }
+                domain_of.insert(v, per_var_terms[idx].iter().map(|t| t.0).collect());
+            }
+        }
+
+        let mut value_terms: Vec<(usize, i64, i64, usize)> = Vec::new(); // (var, value, in-eps cost, #outside)
+        let mut max_cost: i64 = 0;
+        for (&v, terms) in freed.iter().zip(per_var_terms) {
+            for (a, cost, outside) in terms {
+                max_cost = max_cost.max(cost);
                 value_terms.push((v, a, cost, outside));
             }
         }
@@ -1556,6 +1663,9 @@ impl<'a> PairLns<'a> {
                             domain_of[&j].iter().filter_map(move |&b| self.pair_cost(i, j, a, b).map(|c| (a, b, c)))
                         })
                         .collect();
+                    if total_min_out_eq_max && rows.is_empty() {
+                        return None;
+                    }
                     if rows.len() > max_rows_per_pair {
                         rows.select_nth_unstable_by_key(max_rows_per_pair, |r| r.2);
                         rows.truncate(max_rows_per_pair);
@@ -1567,6 +1677,17 @@ impl<'a> PairLns<'a> {
                 }
             }
         }
+
+        let mut solver = PumpkinSolver::default();
+        let mut record_var: FxHashMap<usize, DomainId> = FxHashMap::default();
+        for &v in freed {
+            record_var.insert(v, solver.new_sparse_integer(domain_of[&v].iter().map(|&x| x as i32).collect::<Vec<_>>()));
+        }
+        let tag = solver.new_constraint_tag();
+        solver
+            .add_constraint(all_different(freed.iter().map(|v| record_var[v]).collect::<Vec<_>>(), tag))
+            .post()
+            .ok()?;
 
         // Pumpkin's `equals(error_terms, 0)` sums the upper bounds of EVERY term in `error_terms`
         // (all domain literals across `freed` + all pair rows) in `i32` arithmetic. If that raw sum
@@ -1886,5 +2007,87 @@ mod tests {
         let (err, polished) = lns.polish(vec![9, 1, 2, 3], &cfg, Instant::now() + Duration::from_secs(5), 1);
         assert_eq!(err, 0);
         assert_eq!(polished, enc, "polish must target and repair t=1-only violations");
+    }
+
+    #[test]
+    fn bound_pruned_solve_neighbourhood_matches_bruteforce() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+        let n = 6usize;
+        let cells = 9i64;
+        for case in 0..30 {
+            let mut t1 = CpModel::new(None);
+            t1.num_vars = n;
+            for v in 0..n {
+                let mut vals = Vec::new();
+                let mut costs = Vec::new();
+                for a in 0..cells {
+                    if rng.gen_bool(0.75) {
+                        vals.push(vec![a]);
+                        costs.push(rng.gen_range(0..150));
+                    }
+                }
+                if vals.is_empty() {
+                    vals.push(vec![v as i64]);
+                    costs.push(0);
+                }
+                t1.table_constraints.push(TableConstraint { vars: vec![v], values: vals, costs });
+            }
+            let enc: Vec<i64> = (0..n as i64).collect();
+            let mut pair_ok = vec![vec![(false, 1.0f64); (cells * cells) as usize]; n * n];
+            let force_consistent = case >= 15;
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    for a in 0..cells {
+                        for b in 0..cells {
+                            let ok = a != b && rng.gen_bool(if force_consistent { 0.85 } else { 0.5 });
+                            let err = if ok { rng.gen_range(0..100) as f64 / 1000.0 } else { 1.0 };
+                            pair_ok[i * n + j][(a * cells + b) as usize] = (ok, err);
+                            pair_ok[j * n + i][(b * cells + a) as usize] = (ok, err);
+                        }
+                    }
+                }
+            }
+            let validator = move |e: &[i64], x: &[i64]| -> (bool, f64) {
+                let (i, j) = (e[0] as usize, e[1] as usize);
+                pair_ok[i * n + j][(x[0] * cells + x[1]) as usize]
+            };
+            let lns = PairLns::new(&t1, enc, cells - 1, &validator);
+            let mut assign: Vec<i64> = (0..n as i64).collect();
+            assign.shuffle(&mut rng);
+            let freed = vec![0usize, 1, 2];
+            let before = lns.local_error(&freed, &assign).0;
+            let taken: HashSet<i64> = (3..n).map(|v| assign[v]).collect();
+            let mut doms: Vec<Vec<i64>> = Vec::new();
+            for &v in &freed {
+                let mut d: Vec<i64> = lns.candidates[v].iter().copied().filter(|x| !taken.contains(x)).collect();
+                d.push(assign[v]);
+                d.sort_unstable();
+                d.dedup();
+                doms.push(d);
+            }
+            let mut bf_best = before;
+            for &a0 in &doms[0] {
+                for &a1 in &doms[1] {
+                    if a1 == a0 { continue; }
+                    for &a2 in &doms[2] {
+                        if a2 == a0 || a2 == a1 { continue; }
+                        let mut cand = assign.clone();
+                        cand[0] = a0; cand[1] = a1; cand[2] = a2;
+                        let e = lns.local_error(&freed, &cand).0;
+                        if e < bf_best { bf_best = e; }
+                    }
+                }
+            }
+            let got = lns.solve_neighbourhood(&freed, &assign, Some(before), Duration::from_secs(5), 1000, false);
+            if bf_best < before {
+                let vals = got.unwrap_or_else(|| panic!("case {case}: missed improving move bf_best={bf_best} < before={before}"));
+                let mut cand = assign.clone();
+                for (v, val) in vals { cand[v] = val; }
+                let got_err = lns.local_error(&freed, &cand).0;
+                assert_eq!(got_err, bf_best, "case {case}: pruned optimum {got_err} != brute force {bf_best}");
+            } else {
+                assert!(got.is_none(), "case {case}: returned move when no strictly improving move exists");
+            }
+        }
     }
 }

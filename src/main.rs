@@ -149,29 +149,48 @@ pub struct Args {
     #[arg(long, default_value = "100")]
     lns_elite_every: usize,
 
-    /// Sampled setting: top up each LNS step's freed records with RANDOM records (as before 2026-12-25)
-    /// instead of records in a pair outside epsilon with the freed violated pair
+    /// Sampled setting: top up each LNS step's freed records with records in a pair outside epsilon with
+    /// the freed violated pair, instead of random records (the default). Hurt on the tight 2D datasets
+    /// (restarts stuck a few pairs short), helped on a 3D grid with many free cells
     #[arg(long)]
-    lns_random_fill: bool,
+    lns_related_fill: bool,
 
-    /// Sampled setting: find the start of the pair LNS with OR-Tools CP-SAT (all threads) instead of Pumpkin:
-    /// the first database whose every record and pair is within f x eps, for f in --ortools-levels. Needs a
-    /// binary built with `--features ortools` (OR-Tools installed, ORTOOLS_PREFIX). Falls back to Pumpkin
+    /// Sampled setting: run OR-Tools CP-SAT sparse-backbone 2-step optimize-then-enumerate (up to
+    /// --lns-outputs globally consistent DBs), falling back to Pumpkin LNS if OR-Tools finds none or
+    /// exceeds memory. Needs a binary built with `--features ortools` (ORTOOLS_PREFIX).
     #[arg(long)]
     ortools_start: bool,
 
-    /// Sampled setting, --ortools-start: tightness levels f, tried in this order
+    /// Sampled setting, --ortools-start: disable Bernstein variance-scaled caps and use flat
+    /// `--ortools-levels` (f * eps) instead. Bernstein is ON by default.
+    #[arg(long)]
+    no_ortools_bernstein: bool,
+
+    /// Sampled setting, --ortools-start (Bernstein on): z-score ladder tried in ascending order
+    #[arg(long, value_delimiter = ',', default_value = "1.5,2,2.5,3,3.5,4,5,7,inf")]
+    ortools_z_levels: Vec<f64>,
+
+    /// Sampled setting, --ortools-start (--no-ortools-bernstein): flat tightness levels f, tried in order
     #[arg(long, value_delimiter = ',', default_value = "0.15,0.2,0.25,0.3,0.35,0.4,0.45,0.5,0.65,0.8,1")]
     ortools_levels: Vec<f64>,
+
+    /// Sampled setting, --ortools-start: sparse backbone degree K (MWST union top-K pairs per record)
+    #[arg(long, default_value = "8")]
+    ortools_backbone_k: usize,
 
     /// Sampled setting, --ortools-start: seconds for all levels together (one level gets at most 300)
     #[arg(long, default_value = "900")]
     ortools_secs: f64,
 
-    /// Sampled setting, --ortools-start: then minimise the error with CP-SAT for this many seconds over the
-    /// databases within 1.5 f x eps, starting from the found one (0 = off)
-    #[arg(long, default_value = "0")]
+    /// Sampled setting, --ortools-start: 2-step optimize budget in seconds before enumerating
+    /// near-optimal DBs (automatically falls back to feasibility enumeration if 3-col cost tables
+    /// exceed memory; 0 = skip opt)
+    #[arg(long, default_value = "120")]
     ortools_opt_secs: f64,
+
+    /// Sampled setting, --ortools-start: enumerate DBs with rounded cost <= ceil(margin * opt_val)
+    #[arg(long, default_value = "1.15")]
+    ortools_opt_margin: f64,
 }
 
 /// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
@@ -361,11 +380,15 @@ fn main() {
                     pool_stall_secs: args.lns_pool_stall_secs,
                     pool_stall_restarts: args.lns_pool_stall_restarts,
                     elite_every: args.lns_elite_every,
-                    related_fill: !args.lns_random_fill,
+                    related_fill: args.lns_related_fill,
                     ortools_start: args.ortools_start,
+                    ortools_bernstein: !args.no_ortools_bernstein,
+                    ortools_z_levels: args.ortools_z_levels.clone(),
                     ortools_levels: args.ortools_levels.clone(),
+                    ortools_backbone_k: args.ortools_backbone_k,
                     ortools_secs: args.ortools_secs,
                     ortools_opt_secs: args.ortools_opt_secs,
+                    ortools_opt_margin: args.ortools_opt_margin,
                 },
             );
             match outcome {

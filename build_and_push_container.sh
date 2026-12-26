@@ -47,6 +47,10 @@ FROM $BASE_IMAGE
 COPY post.sh /tmp/post.sh
 RUN bash -euxo pipefail /tmp/post.sh && rm /tmp/post.sh
 ENV LIBCLANG_PATH=/usr/lib/llvm-14/lib
+ENV ORTOOLS_PREFIX=/opt/ortools
+ENV PROTOC=/opt/ortools/bin/protoc
+ENV LD_LIBRARY_PATH="/opt/ortools/lib"
+ENV PATH="/opt/ortools/bin:${PATH}"
 EOF
 
     echo "Building docker image $IMAGE_TAG from $DEF_FILE..."

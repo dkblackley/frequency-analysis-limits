@@ -2,14 +2,16 @@ Bootstrap: docker
 From: rust:1.95-bookworm
 
 %post
-    # Build deps for the crates we still use:
+    # Build deps for this codebase:
     #   - highs-sys (good_lp "highs"): cmake + C++ toolchain, and libclang for bindgen
     #   - coin_cbc  (good_lp default feature): coinor-libcbc-dev
     #   - .cargo/config.toml passes `-l protobuf`: libprotobuf-dev provides libprotobuf.so
-    # Everything lives in the image, so the build job no longer needs the portable
-    # CMake / LLVM / OR-Tools downloads in /scratch.
+    #   - cp_sat (--features ortools): Google OR-Tools C++ v9.15.6755 installed in /opt/ortools
+    #     (crates/cp_sat/build.rs auto-detects /opt/ortools or $ORTOOLS_PREFIX, and ships protoc 33.1)
     apt-get update
     apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
         cmake \
         clang \
         libclang-dev \
@@ -19,9 +21,19 @@ From: rust:1.95-bookworm
         libprotobuf-dev \
         coinor-libcbc-dev
 
+    mkdir -p /opt/ortools
+    curl -fsSL "https://github.com/google/or-tools/releases/download/v9.15/or-tools_amd64_debian-12_cpp_v9.15.6755.tar.gz" \
+        | tar -xz --strip-components=1 -C /opt/ortools
+    echo "/opt/ortools/lib" > /etc/ld.so.conf.d/ortools.conf
+    ldconfig
+
     # Clean up to keep the container small
     apt-get clean
     rm -rf /var/lib/apt/lists/*
 
 %environment
     export LIBCLANG_PATH=/usr/lib/llvm-14/lib
+    export ORTOOLS_PREFIX=/opt/ortools
+    export PROTOC=/opt/ortools/bin/protoc
+    export LD_LIBRARY_PATH="/opt/ortools/lib:${LD_LIBRARY_PATH:-}"
+    export PATH="/opt/ortools/bin:${PATH}"

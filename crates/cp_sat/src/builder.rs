@@ -1059,6 +1059,129 @@ impl CpModelBuilder {
                 || status == proto::CpSolverStatus::Infeasible);
         Enumeration { solutions, complete, response }
     }
+
+    /// Enumerates solutions using a caller-supplied callback (return `ControlFlow::Break(())` to stop early)
+    /// and an optional external stop flag (e.g. a memory watchdog).
+    ///
+    /// Like `enumerate_solutions`, CP-SAT only enumerates without objective and on 1 thread, so any
+    /// objective is stripped and `enumerate_all_solutions = true`, `num_workers = 1` are forced.
+    /// Returns `(final_response, complete)` where `complete` is true only if the callback never requested
+    /// `Break(())` and CP-SAT finished with `Optimal` or `Infeasible`. Note: OR-Tools may set `stop`
+    /// internally when a search finishes normally, so the caller should track external abort reasons
+    /// (such as OOM) separately rather than inferring them from `stop`.
+    pub fn enumerate_solutions_with_callback(
+        &self,
+        params: &proto::SatParameters,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        mut on_solution: impl FnMut(&proto::CpSolverResponse) -> std::ops::ControlFlow<()> + Send,
+    ) -> (proto::CpSolverResponse, bool) {
+        let mut params = params.clone();
+        params.enumerate_all_solutions = Some(true);
+        params.num_workers = Some(1);
+        params.num_search_workers = None;
+
+        let without_objective;
+        let has_objective =
+            self.proto.objective.is_some() || self.proto.floating_point_objective.is_some();
+        let model = if has_objective {
+            without_objective = proto::CpModelProto {
+                objective: None,
+                floating_point_objective: None,
+                ..self.proto.clone()
+            };
+            &without_objective
+        } else {
+            &self.proto
+        };
+
+        let mut stopped_by_cb = false;
+        let response = {
+            let mut callbacks = ffi::Callbacks::default().on_solution(|r| {
+                let flow = on_solution(r);
+                if flow.is_break() {
+                    stopped_by_cb = true;
+                }
+                flow
+            });
+            if let Some(flag) = stop {
+                callbacks = callbacks.stop_when(flag);
+            }
+            ffi::solve_with_callbacks(model, &params, callbacks)
+        };
+        let status = response.status();
+        let complete = !stopped_by_cb
+            && (status == proto::CpSolverStatus::Optimal
+                || status == proto::CpSolverStatus::Infeasible);
+        (response, complete)
+    }
+
+    /// Runs CP-SAT's official presolver ONLY (`stop_after_presolve = true`,
+    /// `fill_tightened_domains_in_response = true`, `keep_all_feasible_solutions_in_presolve = true`,
+    /// `num_workers = 1`), returning:
+    /// - `Ok(None)` if OR-Tools proved the model `Infeasible` during presolve (or produced an empty domain),
+    /// - `Ok(Some(domains))` where `domains[v]` is the sorted list of values remaining in variable `v`'s
+    ///   tightened domain (from OR-Tools' `FillTightenedDomainInResponse`),
+    /// - `Err(status)` if presolve stopped without populating `tightened_variables` (e.g., timeout or external `stop`).
+    ///
+    /// Any objective is stripped first so `tightened_variables` reflects all feasible solutions.
+    pub fn presolve_domains(
+        &self,
+        params: &proto::SatParameters,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Vec<Vec<i64>>>, proto::CpSolverStatus> {
+        let mut params = params.clone();
+        params.num_workers = Some(1);
+        params.num_search_workers = None;
+        params.stop_after_presolve = Some(true);
+        params.fill_tightened_domains_in_response = Some(true);
+        params.keep_all_feasible_solutions_in_presolve = Some(true);
+
+        let without_objective;
+        let has_objective =
+            self.proto.objective.is_some() || self.proto.floating_point_objective.is_some();
+        let model = if has_objective {
+            without_objective = proto::CpModelProto {
+                objective: None,
+                floating_point_objective: None,
+                ..self.proto.clone()
+            };
+            &without_objective
+        } else {
+            &self.proto
+        };
+
+        let mut callbacks = ffi::Callbacks::default();
+        if let Some(flag) = stop {
+            callbacks = callbacks.stop_when(flag);
+        }
+        let response = ffi::solve_with_callbacks(model, &params, callbacks);
+        let status = response.status();
+        if status == proto::CpSolverStatus::Infeasible {
+            return Ok(None);
+        }
+        let n_vars = self.proto.variables.len();
+        if response.tightened_variables.len() == n_vars {
+            let mut domains = Vec::with_capacity(n_vars);
+            for tv in &response.tightened_variables {
+                let vals: Vec<i64> = tv
+                    .domain
+                    .chunks_exact(2)
+                    .flat_map(|c| c[0]..=c[1])
+                    .collect();
+                if vals.is_empty() {
+                    return Ok(None);
+                }
+                domains.push(vals);
+            }
+            return Ok(Some(domains));
+        }
+        if response.solution.len() == n_vars
+            && (status == proto::CpSolverStatus::Optimal || status == proto::CpSolverStatus::Feasible)
+        {
+            return Ok(Some(response.solution.iter().map(|&v| vec![v]).collect()));
+        }
+        Err(status)
+    }
 }
 
 /// Result of [CpModelBuilder::enumerate_solutions].

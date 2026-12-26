@@ -22,6 +22,7 @@ use std::io::BufWriter;
 use std::time::{Duration, Instant};
 
 mod error;
+pub mod freq_tables;
 pub mod lazy_lns;
 pub mod lazy_pairs;
 pub mod mini_solver;
@@ -91,16 +92,49 @@ pub struct SampledSearch {
     pub elite_every: usize,
     /// Phase 1: free records related to the violated pair instead of random ones (see LnsConfig)
     pub related_fill: bool,
-    /// Start the pair LNS from OR-Tools CP-SAT (needs `--features ortools`, see lazy_lns::LnsConfig)
+    /// Run OR-Tools CP-SAT sparse-backbone 2-step optimize-then-enumerate (needs `--features ortools`)
     pub ortools_start: bool,
+    pub ortools_bernstein: bool,
+    pub ortools_z_levels: Vec<f64>,
     pub ortools_levels: Vec<f64>,
+    pub ortools_backbone_k: usize,
     pub ortools_secs: f64,
     pub ortools_opt_secs: f64,
+    pub ortools_opt_margin: f64,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0, pool_stall_secs: 120.0, pool_stall_restarts: 8, elite_every: 100, related_fill: true, ortools_start: false, ortools_levels: LnsConfig::default().ortools_levels, ortools_secs: 900.0, ortools_opt_secs: 0.0 }
+        let d = LnsConfig::default();
+        Self {
+            restarts: 64,
+            lns_hours: 0.0,
+            max_rows_per_pair: 1_000,
+            outputs: 1000,
+            stall_steps: 5000,
+            near_pairs: 20,
+            pipeline_attempt: 1,
+            start_secs: 60.0,
+            start_solves: 0,
+            start_mem_gb: 0.0,
+            lazy_pairs: false,
+            symmetry_pick: true,
+            symmetry_secs: 600.0,
+            require_consistent: false,
+            max_solutions: 0,
+            pool_stall_secs: 120.0,
+            pool_stall_restarts: 8,
+            elite_every: 100,
+            related_fill: false,
+            ortools_start: false,
+            ortools_bernstein: d.ortools_bernstein,
+            ortools_z_levels: d.ortools_z_levels,
+            ortools_levels: d.ortools_levels,
+            ortools_backbone_k: d.ortools_backbone_k,
+            ortools_secs: d.ortools_secs,
+            ortools_opt_secs: d.ortools_opt_secs,
+            ortools_opt_margin: d.ortools_opt_margin,
+        }
     }
 }
 
@@ -343,7 +377,8 @@ pub fn lama_attack(
     let delta = 0.1; // fix to 90% confidence
     let num_queries;
 
-    let get_observed_prob: Box<dyn Sync + Send + Fn(&[i64]) -> f64 + '_>;
+    // Observed frequency per MBQ (from the sampled queries, or the true distribution when every query is seen)
+    let observed_of_mbq: Box<dyn Sync + Send + Fn(&DomPair) -> f64 + '_>;
 
     if *query_percent != 1.0 {
         // we're going to sample. (The all-possible-responses argument is unused by the sampler and
@@ -376,10 +411,7 @@ pub fn lama_attack(
             .collect();
         drop(observed_queries);
 
-        get_observed_prob = Box::new(move |enc_tuple: &[i64]| -> f64 {
-            let target_mbq = mbq_of(enc_tuple, coords_ref);
-            pair_index.get(&target_mbq).map_or(0.0, |&i| observed[i])
-        });
+        observed_of_mbq = Box::new(move |mbq: &DomPair| -> f64 { pair_index.get(mbq).map_or(0.0, |&i| observed[i]) });
     } else {
         eps = max_dist_err;
         // How many queries can we do? A query is a hyperrectangle, The total number of hyper rectangles
@@ -391,16 +423,43 @@ pub fn lama_attack(
         }
         num_queries = total as usize;
 
-        get_observed_prob = Box::new(move |enc_tuple: &[i64]| -> f64 {
-            query_dist_ref.cumulative_prob_lookup(&mbq_of(enc_tuple, coords_ref))
-        });
+        observed_of_mbq = Box::new(move |mbq: &DomPair| -> f64 { query_dist_ref.cumulative_prob_lookup(mbq) });
     }
 
     // if in the 'perfect' world only use things within 0.001\% of the true
     let active_eps = if eps == 0.0 { 1e-6 } else { eps };
+    let get_observed_prob = |enc_tuple: &[i64]| -> f64 { observed_of_mbq(&mbq_of(enc_tuple, coords_ref)) };
+
+    // Both frequencies precomputed once (freq_tables.rs): a check is then two array reads instead of four
+    // allocations and two hash lookups (~2 s -> well under 0.1 s per LNS step on New Hampshire). Same f64
+    // values, so the same answers; a sample is compared with the lookups above before the tables are used.
+    let freq = {
+        let t0 = Instant::now();
+        let records = loaded_db.get_universe();
+        let expected_of_mbq = |mbq: &DomPair| -> f64 { attacker_dist_ref.cumulative_prob_lookup(mbq) };
+        let tables = freq_tables::FreqTables::build(&low_pair, &high_pair, largest_possible_val, &records, &*observed_of_mbq, &expected_of_mbq);
+        match tables.check_against(&records, &get_observed_prob, &get_expected_prob, 20_000) {
+            Ok(()) => {
+                info!("Frequency tables built in {:.1}s ({}); 20000 sampled checks match the lookups", t0.elapsed().as_secs_f64(), tables.describe());
+                Some(tables)
+            }
+            Err(e) => {
+                error!("Frequency tables differ from the lookups ({e}); using the slower lookups");
+                None
+            }
+        }
+    };
+    let observed_prob = |enc_tuple: &[i64]| -> f64 {
+        match &freq {
+            Some(t) => t.observed(enc_tuple),
+            None => get_observed_prob(enc_tuple),
+        }
+    };
     let validate_candidate = |enc_tuple: &[i64], proposed_plaintexts: &[i64]| -> (bool, f64) {
-        let obs_prob = get_observed_prob(enc_tuple);
-        let exp_prob = get_expected_prob(proposed_plaintexts);
+        let (obs_prob, exp_prob) = match &freq {
+            Some(t) => (t.observed(enc_tuple), t.expected(proposed_plaintexts)),
+            None => (get_observed_prob(enc_tuple), get_expected_prob(proposed_plaintexts)),
+        };
 
         (
             (obs_prob - exp_prob).abs() <= active_eps,
@@ -429,7 +488,8 @@ pub fn lama_attack(
         for (idx, enc) in var_index_map.values() {
             enc_of_var[*idx as usize] = *enc;
         }
-        let lns = PairLns::new(translator.proto_model_ref(), enc_of_var.clone(), largest_possible_val, &validate_candidate);
+        let lns = PairLns::new(translator.proto_model_ref(), enc_of_var.clone(), largest_possible_val, &validate_candidate)
+            .with_observed(&observed_prob);
         let cfg = LnsConfig {
             restarts: sampled_search.restarts,
             max_rows_per_pair: sampled_search.max_rows_per_pair,
@@ -451,10 +511,15 @@ pub fn lama_attack(
             elite_every: sampled_search.elite_every,
             related_fill: sampled_search.related_fill,
             eps: active_eps,
+            num_queries,
             ortools_start: sampled_search.ortools_start,
+            ortools_bernstein: sampled_search.ortools_bernstein,
+            ortools_z_levels: sampled_search.ortools_z_levels.clone(),
             ortools_levels: sampled_search.ortools_levels.clone(),
+            ortools_backbone_k: sampled_search.ortools_backbone_k,
             ortools_secs: sampled_search.ortools_secs,
             ortools_opt_secs: sampled_search.ortools_opt_secs,
+            ortools_opt_margin: sampled_search.ortools_opt_margin,
             deadline: (sampled_search.lns_hours > 0.0)
                 .then(|| Instant::now() + Duration::from_secs_f64(sampled_search.lns_hours * 3600.0)),
             ..LnsConfig::default()

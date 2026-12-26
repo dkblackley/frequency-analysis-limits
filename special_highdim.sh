@@ -40,10 +40,10 @@ SETUP_MARGIN_FRAC=0.15 # as run_me.sh: LNS budget = time * (1 - this) - 15 min
 
 # key           dir           dim prob   mem_gb cpus time_h start_secs pipeline_attempts
 CONFIGS="
-6d_p0.3        6x6x6x6x6x6   6   0.3    500    48   160    172800     2
-6d_p0.01       6x6x6x6x6x6   6   0.01   900    48   160    172800     2
-6d_p0.001      6x6x6x6x6x6   6   0.001  1900   64   160    172800     2
-5d_p0.005      6x6x6x6x6     5   0.005  100    32   160    21600      6
+6d_p0.3        6x6x6x6x6x6   6   0.3    500    8    160    172800     2
+6d_p0.01       6x6x6x6x6x6   6   0.01   900    8    160    172800     2
+6d_p0.001      6x6x6x6x6x6   6   0.001  1900   8    160    172800     2
+5d_p0.005      6x6x6x6x6     5   0.005  100    8    160    21600      6
 "
 
 if [[ -z "${NO_PULL:-}" && -z "${DRY_RUN:-}" ]]; then

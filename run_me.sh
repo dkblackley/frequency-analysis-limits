@@ -121,11 +121,11 @@ NOISE="${NOISE:-}"           # 1: add the TV-noise sweep, only: nothing else
 read -r -a NOISES_ARR <<< "${NOISES:-0.005 0.01 0.02 0.03 0.04 0.05}"   # same TV distances as the 15x15 table
 NOISE_MEM_GB="${NOISE_MEM_GB:-64}"   # first attempt for p = 1 perfect noise; OOM doubles it (bigmem past NORMAL_MAX_GB)
 NOISE_TIME_H="${NOISE_TIME_H:-12}"   # first attempt for p = 1 perfect noise; TIMEOUT doubles it
-NOISE_CPUS="${NOISE_CPUS:-32}"
+NOISE_CPUS="${NOISE_CPUS:-8}"
 read -r -a NOISE_PROBS_ARR <<< "${NOISE_PROBS:-0.05}"   # <1: sampled (4 runs + merge, noise unknown); 1: perfect (noise bound known)
 PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks ~5-6 GB on 50x50_pad10)
 PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
-PERFECT_CPUS="${PERFECT_CPUS:-16}"
+PERFECT_CPUS="${PERFECT_CPUS:-8}"
 MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.0) cap (0 = unlimited)
 # OR-Tools sparse-backbone 2-step optimize-then-enumerate (--ortools-start, Bernstein + 1k outputs by default): on if OR-Tools is installed at ORTOOLS_DIR
 ORTOOLS_DIR="${ORTOOLS_DIR:-/scratch/dblackle/ortools}"
@@ -135,7 +135,8 @@ ORTOOLS_START="${ORTOOLS_START:-1}"
 # ---------------------------------------------------------------- resources
 # Measured: 50x50 base is ~3-10 GB; with OR-Tools Bernstein k=8 3-col opt, even highway/shopparis/
 # busstop/cali at 1% uniform need ~5.6-7.6 GB for tables (+ base). Ask 24G so opt fits on attempt 1.
-CPUS_2D="${CPUS_2D:-16}"
+CPUS_2D="${CPUS_2D:-8}"
+CPUS_HIGHDIM="${CPUS_HIGHDIM:-8}"
 MEM_2D_GB="${MEM_2D_GB:-24}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
 RUNS="${RUNS:-1}"            # runs per 2D sampled config; 1 (default since 2026-12-16) = single run into <grid>/,
@@ -239,38 +240,38 @@ highdim_configs() {
     for hd in "${HIGHDIM_DISTS_ARR[@]}"; do
         for p in "${HIGHDIM_PROBS_ARR[@]}"; do
             # Measured backbone sizes (Bernstein k=8 + chunked OR-Tools presolve):
-            #   nh (3D, n=1349): 1.5M-15.5M rows (0.8-8.5 GB opt + ~6 GB base) -> 32G / 4h / 16cpu (normal)
+            #   nh (3D, n=1349): 1.5M-15.5M rows (0.8-8.5 GB opt + ~6 GB base) -> 32G / 4h / 8cpu (normal)
             #   grid2d (n=11): tiny -> 8G / 0.5h / 8cpu (normal)
-            #   grid3d (n=65): up to ~11 GB 3-col opt at 1% unif -> 16G / 1h / 16cpu (normal)
-            #   grid4d (n=443): 5% shrinks 26x via chunked presolve (~0.15 GB) -> 16G/2h;
-            #                   2% feas ~12 GB -> 48G/4h; 1% feas ~19 GB -> 64G/6h (all normal!)
-            #   grid5d (n=2679): 5%/2% opt ~23-29 GB + ~15 GB base -> 80G/12h;
-            #                    1% feas ~35 GB + ~15 GB base -> 128G/16h (all normal!)
-            #   grid6d (n=16308): base query dist + FreqTables 220-400 GB on hopper -> 512G/48h/48cpu (bigmem)
-            echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 32 4 16 0"
+            #   grid3d (n=65): up to ~11 GB 3-col opt at 1% unif -> 16G / 1h / 8cpu (normal)
+            #   grid4d (n=443): 5% shrinks 26x via chunked presolve (~0.15 GB) -> 16G/2h/8cpu;
+            #                   2% feas ~12 GB -> 48G/4h/8cpu; 1% feas ~19 GB -> 64G/6h/8cpu (all normal!)
+            #   grid5d (n=2679): 5%/2% opt ~23-29 GB + ~15 GB base -> 80G/12h/8cpu;
+            #                    1% feas ~35 GB + ~15 GB base -> 128G/16h/8cpu (all normal!)
+            #   grid6d (n=16308): base query dist + FreqTables 220-400 GB on hopper -> 512G/48h/8cpu (bigmem)
+            echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 32 4 $CPUS_HIGHDIM 0"
             local dim dir
             for dim in 2 3 4 5 6; do
                 dir=$(printf '6%.0s' $(seq 1 "$dim") | sed 's/./&x/g; s/x$//')
                 if [[ $dim -eq 2 ]]; then
-                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 8 0.5 8 0"
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 8 0.5 $CPUS_HIGHDIM 0"
                 elif [[ $dim -eq 3 ]]; then
-                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 1 16 0"
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 1 $CPUS_HIGHDIM 0"
                 elif [[ $dim -eq 4 ]]; then
                     if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.05) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 2 16 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 2 $CPUS_HIGHDIM 0"
                     elif awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 48 4 16 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 48 4 $CPUS_HIGHDIM 0"
                     else
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 64 6 16 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 64 6 $CPUS_HIGHDIM 0"
                     fi
                 elif [[ $dim -eq 5 ]]; then
                     if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 80 12 32 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 80 12 $CPUS_HIGHDIM 0"
                     else
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 128 16 32 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 128 16 $CPUS_HIGHDIM 0"
                     fi
                 else
-                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 512 48 48 0"
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 512 48 $CPUS_HIGHDIM 0"
                 fi
             done
         done

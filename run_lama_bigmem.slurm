@@ -3,7 +3,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --partition=bigmem
 #SBATCH --mem=3000G
-#SBATCH --cpus-per-task=64
+#SBATCH --cpus-per-task=8
 #SBATCH --time=7-00:00:00
 #SBATCH --job-name=LAMa_bigmem
 # One LAMa configuration on bigmem with up to 3 TB. Submitted by special_highdim.sh, which sets the

@@ -53,8 +53,8 @@ impl<'a> QueryDistribution<'a> {
         let (_probs_and_dom_pairs_raw, sampler, weights, total_weight, dom_pair_to_known_weight) =
             match dist {
                 DistributionType::Uniform => Self::new_uniform_internal(pairs.clone()),
-                DistributionType::Gaussian => Self::new_gaussian(&pairs),
-                DistributionType::Beta => Self::new_beta(&pairs),
+                DistributionType::Gaussian => Self::new_gaussian(&pairs, &lowest_rec, &largest_rec),
+                DistributionType::Beta => Self::new_beta(&pairs, &lowest_rec, &largest_rec),
                 DistributionType::Flat => Self::new_flat(&pairs, encrypted_db),
             };
 
@@ -454,8 +454,39 @@ impl<'a> QueryDistribution<'a> {
         )
     }
 
+    /// Linearly axis-weighted query coordinate `u in (0, 1)`:
+    ///   u_k = (interval_tri_index(lo_k, hi_k, N_k) + 0.5) / (N_k * (N_k + 1) / 2)
+    ///   u(q) = sum_{k=0}^{d-1} (k + 1) * u_k / sum_{k=0}^{d-1} (k + 1)
+    ///
+    /// Keeps REMIN's exact 1D parameters (`Normal(0.5, 0.2)` and `Beta(2, 1)`) while spreading
+    /// weight across every axis with distinct linear weights `(1, 2, ..., d)` so reflections and
+    /// equal-size axis swaps are broken across 2D and higher dimensions (for 1D, reduces to
+    /// `(i + 0.5) / Q`).
+    #[inline]
+    fn axis_weighted_position(
+        pair: &DomPair,
+        lowest_rec: &[Value],
+        sizes: &[usize],
+        axis_totals: &[f64],
+        weight_sum: f64,
+    ) -> f64 {
+        if sizes.is_empty() {
+            return 0.5;
+        }
+        let mut acc = 0.0f64;
+        for k in 0..sizes.len() {
+            let lo = (pair.0[k] - lowest_rec[k]) as usize;
+            let hi = (pair.1[k] - lowest_rec[k]) as usize;
+            let u_k = (Self::interval_tri_index(lo, hi, sizes[k]) as f64 + 0.5) / axis_totals[k];
+            acc += ((k + 1) as f64) * u_k;
+        }
+        acc / weight_sum
+    }
+
     pub fn new_gaussian(
         pairs: &[DomPair],
+        lowest_rec: &[Value],
+        largest_rec: &[Value],
     ) -> (
         Vec<(f64, DomPair)>,
         WeightedIndex<f64>,
@@ -463,20 +494,32 @@ impl<'a> QueryDistribution<'a> {
         f64,
         FxHashMap<DomPair, f64>,
     ) {
-        // Params taken from REMIN
-        let mu = pairs.len() as f64 / 2.0;
-        let sigma = pairs.len() as f64 / 5.0;
+        // Normalized equivalent of REMIN's Normal(Q / 2, Q / 5) over u in (0, 1).
+        let sizes: Vec<usize> = lowest_rec
+            .iter()
+            .zip(largest_rec.iter())
+            .map(|(&lo, &hi)| (hi - lo + 1) as usize)
+            .collect();
+        let axis_totals: Vec<f64> = sizes.iter().map(|&s| (s * (s + 1) / 2) as f64).collect();
+        let weight_sum = (sizes.len() * (sizes.len() + 1) / 2) as f64;
         let mut dom_to_weight = FxHashMap::default();
 
-        let normal_dist = Normal::new(mu, sigma).expect("Sigma must be > 0.0");
+        let normal_dist = Normal::new(0.5, 0.2).expect("Sigma must be > 0.0");
         debug!("Finished creating normal distribution");
 
-        // Calculate the 'weights' - The actual prob of sampling this index/Dom pair
+        // Calculate the 'weights' - The actual prob of sampling each DomPair
         let weights: Vec<f64> = pairs
             .par_iter()
             .progress()
-            .enumerate()
-            .map(|(i, _)| normal_dist.pdf(i as f64))
+            .map(|pair| {
+                normal_dist.pdf(Self::axis_weighted_position(
+                    pair,
+                    lowest_rec,
+                    &sizes,
+                    &axis_totals,
+                    weight_sum,
+                ))
+            })
             .collect();
         for i in 0..weights.len() {
             dom_to_weight.insert(pairs[i].clone(), weights[i]);
@@ -505,6 +548,8 @@ impl<'a> QueryDistribution<'a> {
 
     pub fn new_beta(
         pairs: &[DomPair],
+        lowest_rec: &[Value],
+        largest_rec: &[Value],
     ) -> (
         Vec<(f64, DomPair)>,
         WeightedIndex<f64>,
@@ -512,19 +557,27 @@ impl<'a> QueryDistribution<'a> {
         f64,
         FxHashMap<DomPair, f64>,
     ) {
-        // The other methods were slightly 'off' when calculating this dist I think.
+        let sizes: Vec<usize> = lowest_rec
+            .iter()
+            .zip(largest_rec.iter())
+            .map(|(&lo, &hi)| (hi - lo + 1) as usize)
+            .collect();
+        let axis_totals: Vec<f64> = sizes.iter().map(|&s| (s * (s + 1) / 2) as f64).collect();
+        let weight_sum = (sizes.len() * (sizes.len() + 1) / 2) as f64;
         let beta_dist = Beta::new(2.0, 1.0).expect("Alpha/Beta must be > 0.0");
         let mut dom_to_weight = FxHashMap::default();
 
-        let n = pairs.len() as f64;
         let weights: Vec<f64> = pairs
             .par_iter()
             .progress()
-            .enumerate()
-            .map(|(i, _)| {
-                // this prevents 0 prob or 1 prob (I think)
-                let x = (i as f64 + 0.5) / n;
-                beta_dist.pdf(x)
+            .map(|pair| {
+                beta_dist.pdf(Self::axis_weighted_position(
+                    pair,
+                    lowest_rec,
+                    &sizes,
+                    &axis_totals,
+                    weight_sum,
+                ))
             })
             .collect();
         for i in 0..weights.len() {
@@ -987,6 +1040,59 @@ fn test_add_noise_exact_tv_and_randomish() {
                 assert!(
                     err <= tv + 1e-11,
                     "{dist} tv={tv}: enclosing err {err} > tv"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_axis_weighted_gaussian_and_beta_break_all_3d_symmetries() {
+    let side = 4usize;
+    let db: Box<dyn Searchable + Sync + 'static> = Box::new(testDB::new(3, side, 35));
+    let all_pairs = Selector::get_dom_pairs(&db);
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let max_c = (side - 1) as Value;
+
+    for dist in [DistributionType::Gaussian, DistributionType::Beta] {
+        let qd = QueryDistribution::new(all_pairs.clone(), &db, dist.clone());
+        assert!(qd.total_weight > 0.0 && qd.total_weight.is_finite());
+        for pair in &all_pairs {
+            let w = qd.dom_pair_to_known_raw_weight[pair];
+            assert!(w > 0.0 && w.is_finite(), "{dist}: non-positive weight {w} for {pair:?}");
+        }
+
+        for perm in perms {
+            for mask in 0u8..8u8 {
+                if perm == [0, 1, 2] && mask == 0 {
+                    continue;
+                }
+                let mut max_diff = 0.0f64;
+                for x in 0..=max_c {
+                    for y in 0..=max_c {
+                        for z in 0..=max_c {
+                            let pt = [x, y, z];
+                            let sym = [
+                                if (mask & 1) != 0 { max_c - pt[perm[0]] } else { pt[perm[0]] },
+                                if (mask & 2) != 0 { max_c - pt[perm[1]] } else { pt[perm[1]] },
+                                if (mask & 4) != 0 { max_c - pt[perm[2]] } else { pt[perm[2]] },
+                            ];
+                            let p1 = qd.cumulative_prob_lookup(&(pt.to_vec(), pt.to_vec()));
+                            let p2 = qd.cumulative_prob_lookup(&(sym.to_vec(), sym.to_vec()));
+                            max_diff = max_diff.max((p1 - p2).abs());
+                        }
+                    }
+                }
+                assert!(
+                    max_diff > 1e-3,
+                    "{dist} perm={perm:?} mask={mask:#b}: max singleton diff {max_diff:.3e} <= 1e-3"
                 );
             }
         }

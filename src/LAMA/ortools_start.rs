@@ -51,6 +51,9 @@ const BYTES_PER_ROW_PER_WORKER: f64 = 110.0;
 const BYTES_PER_COST_ROW: f64 = 550.0;
 /// Each pair's / record's cost is rounded UP to about this many discrete levels so presolve stays small.
 const COST_LEVELS: i64 = 10;
+/// Cap Phase A CP-SAT search workers strictly below 8 so large 2-col feasibility models do not
+/// spawn excessive parallel worker copies and trip the 85% RSS watchdog.
+const MAX_PHASE_A_WORKERS: i32 = 7;
 /// Max lazy omitted-pair refinement rounds per level in Phase A and Phase B.
 const MAX_PHASE_A_ROUNDS: usize = 8;
 const MAX_PHASE_B_ROUNDS: usize = 4;
@@ -749,7 +752,7 @@ impl PairLns<'_> {
                     break;
                 }
                 let (est_short, _) = self.estimate_active_rows(&cand, &active, &pair_cap);
-                let Some(workers) = worker_cap(threads, est_short, BYTES_PER_ROW, limit) else {
+                let Some(workers) = worker_cap(threads.min(MAX_PHASE_A_WORKERS), est_short, BYTES_PER_ROW, limit) else {
                     let msg = format!(
                         "{lvl_tag}: ~{est_short:.1e} table rows need ~{:.0} GB, too much for the memory limit",
                         est_short * BYTES_PER_ROW / 1e9
@@ -1458,5 +1461,14 @@ mod tests {
             }
         }
         assert!(saw_pruning, "expected at least one z-level to exercise non-trivial presolve pruning");
+    }
+
+    #[test]
+    fn phase_a_worker_cap_is_less_than_8() {
+        assert!((1..8).contains(&MAX_PHASE_A_WORKERS));
+        let uncapped = worker_cap(32_i32.min(MAX_PHASE_A_WORKERS), 1e6, BYTES_PER_ROW, None);
+        assert!(matches!(uncapped, Some(w) if (1..8).contains(&w)), "{uncapped:?}");
+        let capped = worker_cap(32_i32.min(MAX_PHASE_A_WORKERS), 1e6, BYTES_PER_ROW, Some(256_000_000_000));
+        assert!(matches!(capped, Some(w) if (1..8).contains(&w)), "{capped:?}");
     }
 }

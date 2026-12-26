@@ -37,9 +37,13 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "ortools")]
+#[path = "ortools_start.rs"]
+mod ortools_start;
 
 pub type Validator<'a> = dyn Fn(&[i64], &[i64]) -> (bool, f64) + Sync + 'a;
 
@@ -81,6 +85,31 @@ pub struct LnsConfig {
     /// Once at least one consistent DB is in the pool, stop LNS early if this many consecutive
     /// consistent restarts add 0 new distinct DBs (0 = disabled).
     pub pool_stall_restarts: usize,
+    /// Phase 1 "go with the winners": every this many steps, a still-inconsistent restart that is well
+    /// behind the best restart so far (more than 1.1 x its pairs outside epsilon + 2) continues from a copy
+    /// of the best one, with its own random seed, as long as that best is itself still inconsistent. Every
+    /// 4th restart (id % 4 == 0) never copies, so some independent searches remain. 0 = off
+    /// (every restart searches alone, the behaviour before 2026-12-25).
+    pub elite_every: usize,
+    /// Phase 1: fill the freed records beyond the violated pair with records that are themselves in a
+    /// pair outside epsilon with one of the two (then any violated record, then random), instead of
+    /// random records. false = random (the behaviour before 2026-12-25).
+    pub related_fill: bool,
+    /// Epsilon of validate (for the OR-Tools start's tightened levels; 0 = unknown)
+    pub eps: f64,
+    /// Start from OR-Tools CP-SAT instead of Pumpkin (--ortools-start, needs `--features ortools`; see
+    /// ortools_start.rs). Falls back to the Pumpkin start if CP-SAT finds nothing
+    pub ortools_start: bool,
+    /// Tightness levels f (ascending): the first with a database whose every record and pair is within
+    /// f x eps is the start
+    pub ortools_levels: Vec<f64>,
+    /// Wall-clock budget of the OR-Tools start (all levels), and of one level
+    pub ortools_secs: f64,
+    pub ortools_level_secs: f64,
+    /// Then minimise the (rounded) error with CP-SAT for this long over the databases within
+    /// min(1, f x ortools_opt_widen) x eps, hinted with the start (0 = off)
+    pub ortools_opt_secs: f64,
+    pub ortools_opt_widen: f64,
 }
 
 impl Default for LnsConfig {
@@ -103,6 +132,15 @@ impl Default for LnsConfig {
             symmetry_secs: 600.0,
             pool_stall_secs: 120.0,
             pool_stall_restarts: 8,
+            elite_every: 100,
+            related_fill: true,
+            eps: 0.0,
+            ortools_start: false,
+            ortools_levels: vec![0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.65, 0.8, 1.0],
+            ortools_secs: 900.0,
+            ortools_level_secs: 300.0,
+            ortools_opt_secs: 0.0,
+            ortools_opt_widen: 1.5,
         }
     }
 }
@@ -159,6 +197,17 @@ pub struct LnsSummary {
     /// fully consistent database (None = none did). run_me.sh's time limits are sized from this.
     #[serde(default)]
     pub first_consistent_secs: Option<f64>,
+    /// How often a restart continued from a copy of the best restart (LnsConfig::elite_every; 0 = never)
+    #[serde(default)]
+    pub elite_copies: usize,
+    /// OR-Tools start (--ortools-start): the tightness level f of the start (None = Pumpkin start), the
+    /// seconds it took (optimise step included), one line per level tried
+    #[serde(default)]
+    pub ortools_level: Option<f64>,
+    #[serde(default)]
+    pub ortools_secs: f64,
+    #[serde(default)]
+    pub ortools_log: Vec<String>,
     pub max_rows_per_pair: usize,
     /// Symmetry pick (`pick_symmetry`, attacker-side only): number of grid images tried (0 = off), the
     /// polished total error of the lowest-error output in each orientation (index 0 = as found, then the
@@ -352,7 +401,10 @@ impl<'a> PairLns<'a> {
         // a Pumpkin all-different-only solve (no objective) with the rest of --start-secs (at least 60 s).
         // Highway: the objective solve found nothing in 900 s although the problem is easy (see diagnostics).
         let first_secs = cfg.start_secs.min(60.0);
-        let start_values = self
+        let start_values = if let Some(a) = self.ortools_start(cfg, &mut summary) {
+            Some(a.into_iter().enumerate().collect::<Vec<(usize, i64)>>())
+        } else {
+            self
             .solve_neighbourhood(&all, &empty, None, Duration::from_secs_f64(first_secs), cfg.max_rows_per_pair, true)
             .or_else(|| {
                 let rest = (cfg.start_secs - first_secs).max(60.0);
@@ -364,7 +416,8 @@ impl<'a> PairLns<'a> {
                     None => warn!("t = 1 start: all-different-only solve found nothing in {:.1}s", t.elapsed().as_secs_f64()),
                 }
                 found
-            });
+            })
+        };
         let Some(start_values) = start_values
         else {
             // The caller restarts the whole pipeline (new query sample) when this is set
@@ -405,6 +458,13 @@ impl<'a> PairLns<'a> {
         let first_consistent: Mutex<Option<f64>> = Mutex::new(None);
         let restarts_abandoned = AtomicUsize::new(0);
         let restarts_started = AtomicUsize::new(0);
+        // Best phase-1 state any restart has reached (total, assignment, viol); elite_total mirrors its total
+        // so restarts can compare without locking (LnsConfig::elite_every)
+        let elite: Mutex<Option<(i64, Vec<i64>, Vec<usize>)>> = Mutex::new(None);
+        let elite_total = AtomicI64::new(i64::MAX);
+        let elite_copies = AtomicUsize::new(0);
+        // Lowest total any restart has reached (logged once a minute), whether or not elite copying is on
+        let best_total_seen = AtomicI64::new(start_err);
         // Let a consistent restart walk freely until it fills target_outputs or stalls (150 consecutive
         // attempts without a new distinct DB), instead of capping each restart below target_outputs.
         let max_phase2_attempts = 20 * cfg.target_outputs.max(1);
@@ -480,25 +540,28 @@ impl<'a> PairLns<'a> {
                 }
                 step += 1;
                 steps_since_improvement += 1;
-                // Free a random violated pair (none left: purely random), topped up with random records.
+                // Well behind the best restart so far: continue from a copy of it (own seed from here on)
+                if cfg.elite_every > 0
+                    && restart % 4 != 0
+                    && step % cfg.elite_every == 0
+                    && total >= Self::OUTSIDE_EPSILON
+                {
+                    let best = elite_total.load(Ordering::Relaxed);
+                    let (mine, theirs) = (total / Self::OUTSIDE_EPSILON, best / Self::OUTSIDE_EPSILON);
+                    // never copy a consistent best: the copy would go straight to phase 2 and add only
+                    // duplicates (and could trip pool_stall_restarts); phase 2 wants independent databases
+                    if best >= Self::OUTSIDE_EPSILON && best < total && mine as f64 > 1.1 * theirs as f64 + 2.0 {
+                        if let Some((t, a, v)) = elite.lock().unwrap().clone() {
+                            total = t;
+                            assignment = a;
+                            viol = v;
+                            steps_since_improvement = 0;
+                            elite_copies.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let violated_vars: Vec<usize> = (0..self.n).filter(|&v| viol[v] > 0).collect();
-                let mut freed: Vec<usize> = Vec::new();
-                if let Some(&v) = violated_vars.choose(&mut rng) {
-                    let partners: Vec<usize> = (0..self.n)
-                        .filter(|&u| u != v && self.pair_cost(v.min(u), v.max(u), assignment[v.min(u)], assignment[v.max(u)]).is_none())
-                        .collect();
-                    freed.push(v);
-                    if let Some(&u) = partners.choose(&mut rng) {
-                        freed.push(u);
-                    }
-                }
-                let target = cfg.neighbourhood_size.min(self.n).max(freed.len());
-                while freed.len() < target {
-                    let v = rng.gen_range(0..self.n);
-                    if !freed.contains(&v) {
-                        freed.push(v);
-                    }
-                }
+                let freed = self.pick_freed(&violated_vars, &viol, &assignment, &mut rng, cfg.neighbourhood_size, cfg.related_fill);
 
                 let before = self.local_error(&freed, &assignment);
                 if let Some(new_values) = self.solve_neighbourhood(
@@ -517,7 +580,15 @@ impl<'a> PairLns<'a> {
                     let after = self.local_error(&freed, &assignment);
                     if after.0 < before.0 {
                         steps_since_improvement = 0;
+                        let was_outside = total >= Self::OUTSIDE_EPSILON;
                         total += after.0 - before.0;
+                        best_total_seen.fetch_min(total, Ordering::Relaxed);
+                        if was_outside && total < Self::OUTSIDE_EPSILON {
+                            info!(
+                                "Restart {restart}: every pair within epsilon after {step} steps, {:.0}s after the LNS began",
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
                         for &(i, j) in &before.1 {
                             viol[i] -= 1;
                             viol[j] -= 1;
@@ -525,6 +596,13 @@ impl<'a> PairLns<'a> {
                         for &(i, j) in &after.1 {
                             viol[i] += 1;
                             viol[j] += 1;
+                        }
+                        if cfg.elite_every > 0 && total < elite_total.load(Ordering::Relaxed) {
+                            let mut e = elite.lock().unwrap();
+                            if total < elite_total.load(Ordering::Relaxed) {
+                                *e = Some((total, assignment.clone(), viol.clone()));
+                                elite_total.store(total, Ordering::Relaxed);
+                            }
                         }
                     } else {
                         for (v, value) in old {
@@ -546,10 +624,11 @@ impl<'a> PairLns<'a> {
                 };
                 if due {
                     info!(
-                        "LNS progress: {done}/{total_steps} steps ({:.0}%), {:.0}s in, this restart has {} pairs outside epsilon",
+                        "LNS progress: {done}/{total_steps} steps ({:.0}%), {:.0}s in, this restart has {} pairs outside epsilon, best restart so far {}",
                         100.0 * done as f64 / total_steps as f64,
                         started.elapsed().as_secs_f64(),
-                        total / Self::OUTSIDE_EPSILON
+                        total / Self::OUTSIDE_EPSILON,
+                        best_total_seen.load(Ordering::Relaxed) / Self::OUTSIDE_EPSILON
                     );
                 }
             }
@@ -664,6 +743,7 @@ impl<'a> PairLns<'a> {
 
         summary.restarts_finished = restarts_finished.load(Ordering::Relaxed);
         summary.restarts_abandoned = restarts_abandoned.load(Ordering::Relaxed);
+        summary.elite_copies = elite_copies.load(Ordering::Relaxed);
         info!(
             "{} restarts started, {} abandoned (stalled), {} reached consistency{}",
             restarts_started.load(Ordering::Relaxed),
@@ -870,6 +950,13 @@ impl<'a> PairLns<'a> {
         result
     }
 
+    /// Without the `ortools` feature there is no OR-Tools start (main.rs refuses --ortools-start then)
+    #[cfg(not(feature = "ortools"))]
+    #[allow(clippy::unused_self)]
+    fn ortools_start(&self, _cfg: &LnsConfig, _summary: &mut LnsSummary) -> Option<Vec<i64>> {
+        None
+    }
+
     /// Sequential total error of a full database (used inside parallel symmetry-orientation tasks).
     fn score_total_seq(&self, assignment: &[i64]) -> i64 {
         let mut total = 0i64;
@@ -1049,6 +1136,67 @@ impl<'a> PairLns<'a> {
             }
         }
         (total, assignment)
+    }
+
+    /// Records to free in one phase-1 step: a random violated record v and a random record u it is outside
+    /// epsilon with, topped up to `size`. With `related`, first with records in a pair outside epsilon
+    /// with v or u, then any violated record, then random; without, random (the old behaviour, with the
+    /// same random draws).
+    fn pick_freed(
+        &self,
+        violated_vars: &[usize],
+        viol: &[usize],
+        assignment: &[i64],
+        rng: &mut rand::rngs::StdRng,
+        size: usize,
+        related: bool,
+    ) -> Vec<usize> {
+        let outside = |a: usize, b: usize| {
+            self.pair_cost(a.min(b), a.max(b), assignment[a.min(b)], assignment[a.max(b)]).is_none()
+        };
+        let mut freed: Vec<usize> = Vec::new();
+        let mut partners: Vec<usize> = Vec::new();
+        if let Some(&v) = violated_vars.choose(rng) {
+            partners = (0..self.n).filter(|&u| u != v && outside(v, u)).collect();
+            freed.push(v);
+            if let Some(&u) = partners.choose(rng) {
+                freed.push(u);
+            }
+        }
+        let target = size.min(self.n).max(freed.len());
+        if related && freed.len() < target {
+            let mut pool: Vec<usize> = partners.into_iter().filter(|w| !freed.contains(w)).collect();
+            if let [v, u] = freed[..] {
+                pool.extend((0..self.n).filter(|&w| w != v && w != u && viol[w] > 0 && outside(u, w)));
+            }
+            pool.sort_unstable();
+            pool.dedup();
+            pool.shuffle(rng);
+            for w in pool {
+                if freed.len() >= target {
+                    break;
+                }
+                freed.push(w);
+            }
+            // then other violated records (a few tries: they may all be freed already)
+            for _ in 0..4 * size {
+                if freed.len() >= target {
+                    break;
+                }
+                if let Some(&w) = violated_vars.choose(rng) {
+                    if !freed.contains(&w) {
+                        freed.push(w);
+                    }
+                }
+            }
+        }
+        while freed.len() < target {
+            let v = rng.gen_range(0..self.n);
+            if !freed.contains(&v) {
+                freed.push(v);
+            }
+        }
+        freed
     }
 
     /// Error of every t-tuple touching a freed record (their t = 1 tables and every pair with a

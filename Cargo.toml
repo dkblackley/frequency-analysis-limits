@@ -27,6 +27,12 @@ mimalloc = "0.1.48"
 nalgebra = "0.33.3"
 geo = "0.32.0"
 pumpkin-solver = "0.4.0"
+# OR-Tools CP-SAT (crates/cp_sat: the KardinalAI crate + solution callbacks, see its README), opt-in
+cp_sat = { path = "crates/cp_sat", optional = true }
+
+[features]
+# --ortools-start (src/LAMA/ortools_start.rs). Needs OR-Tools >= 9.15 installed: ORTOOLS_PREFIX=<dir>
+ortools = ["dep:cp_sat"]
 
 [dev-dependencies]
 num-rational = "0.4"

@@ -87,11 +87,20 @@ pub struct SampledSearch {
     /// Sampled setting: once at least one consistent DB is found, stop LNS early if this many
     /// consecutive consistent restarts add 0 new distinct DBs (0 = disabled).
     pub pool_stall_restarts: usize,
+    /// Phase 1: a restart well behind the best copies it every this many steps (0 = off, see LnsConfig)
+    pub elite_every: usize,
+    /// Phase 1: free records related to the violated pair instead of random ones (see LnsConfig)
+    pub related_fill: bool,
+    /// Start the pair LNS from OR-Tools CP-SAT (needs `--features ortools`, see lazy_lns::LnsConfig)
+    pub ortools_start: bool,
+    pub ortools_levels: Vec<f64>,
+    pub ortools_secs: f64,
+    pub ortools_opt_secs: f64,
 }
 
 impl Default for SampledSearch {
     fn default() -> Self {
-        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0, pool_stall_secs: 120.0, pool_stall_restarts: 8 }
+        Self { restarts: 64, lns_hours: 0.0, max_rows_per_pair: 1_000, outputs: 1000, stall_steps: 5000, near_pairs: 20, pipeline_attempt: 1, start_secs: 60.0, start_solves: 0, start_mem_gb: 0.0, lazy_pairs: false, symmetry_pick: true, symmetry_secs: 600.0, require_consistent: false, max_solutions: 0, pool_stall_secs: 120.0, pool_stall_restarts: 8, elite_every: 100, related_fill: true, ortools_start: false, ortools_levels: LnsConfig::default().ortools_levels, ortools_secs: 900.0, ortools_opt_secs: 0.0 }
     }
 }
 
@@ -439,6 +448,13 @@ pub fn lama_attack(
             symmetry_secs: sampled_search.symmetry_secs,
             pool_stall_secs: sampled_search.pool_stall_secs,
             pool_stall_restarts: sampled_search.pool_stall_restarts,
+            elite_every: sampled_search.elite_every,
+            related_fill: sampled_search.related_fill,
+            eps: active_eps,
+            ortools_start: sampled_search.ortools_start,
+            ortools_levels: sampled_search.ortools_levels.clone(),
+            ortools_secs: sampled_search.ortools_secs,
+            ortools_opt_secs: sampled_search.ortools_opt_secs,
             deadline: (sampled_search.lns_hours > 0.0)
                 .then(|| Instant::now() + Duration::from_secs_f64(sampled_search.lns_hours * 3600.0)),
             ..LnsConfig::default()

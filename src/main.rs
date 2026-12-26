@@ -142,6 +142,36 @@ pub struct Args {
     /// consecutive consistent restarts add 0 new distinct DBs (0 = disabled).
     #[arg(long, default_value = "8")]
     lns_pool_stall_restarts: usize,
+
+    /// Sampled setting: every this many LNS steps, a still-inconsistent restart well behind the best
+    /// restart (more than 1.1 x its pairs outside epsilon + 2) continues from a copy of it; every 4th
+    /// restart never copies. 0 = off (restarts search alone, as before 2026-12-25)
+    #[arg(long, default_value = "100")]
+    lns_elite_every: usize,
+
+    /// Sampled setting: top up each LNS step's freed records with RANDOM records (as before 2026-12-25)
+    /// instead of records in a pair outside epsilon with the freed violated pair
+    #[arg(long)]
+    lns_random_fill: bool,
+
+    /// Sampled setting: find the start of the pair LNS with OR-Tools CP-SAT (all threads) instead of Pumpkin:
+    /// the first database whose every record and pair is within f x eps, for f in --ortools-levels. Needs a
+    /// binary built with `--features ortools` (OR-Tools installed, ORTOOLS_PREFIX). Falls back to Pumpkin
+    #[arg(long)]
+    ortools_start: bool,
+
+    /// Sampled setting, --ortools-start: tightness levels f, tried in this order
+    #[arg(long, value_delimiter = ',', default_value = "0.15,0.2,0.25,0.3,0.35,0.4,0.45,0.5,0.65,0.8,1")]
+    ortools_levels: Vec<f64>,
+
+    /// Sampled setting, --ortools-start: seconds for all levels together (one level gets at most 300)
+    #[arg(long, default_value = "900")]
+    ortools_secs: f64,
+
+    /// Sampled setting, --ortools-start: then minimise the error with CP-SAT for this many seconds over the
+    /// databases within 1.5 f x eps, starting from the found one (0 = off)
+    #[arg(long, default_value = "0")]
+    ortools_opt_secs: f64,
 }
 
 /// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
@@ -281,6 +311,10 @@ fn main() {
         rayon::current_num_threads()
     );
 
+    if args.ortools_start && !cfg!(feature = "ortools") {
+        error!("--ortools-start needs a binary built with `cargo build --release --features ortools`");
+        std::process::exit(2);
+    }
     let effective_dir_path = ensure_padded_dataset(&args.dir_path, &args.name, args.padding);
 
     if !args.skip_lama {
@@ -326,6 +360,12 @@ fn main() {
                     max_solutions: args.max_solutions,
                     pool_stall_secs: args.lns_pool_stall_secs,
                     pool_stall_restarts: args.lns_pool_stall_restarts,
+                    elite_every: args.lns_elite_every,
+                    related_fill: !args.lns_random_fill,
+                    ortools_start: args.ortools_start,
+                    ortools_levels: args.ortools_levels.clone(),
+                    ortools_secs: args.ortools_secs,
+                    ortools_opt_secs: args.ortools_opt_secs,
                 },
             );
             match outcome {

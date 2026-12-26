@@ -27,6 +27,9 @@ src/LAMA/mod.rs             lama_attack: loads the DB, builds the query distribu
                             Also enclosing_sums (prefix-sum of query weights over enclosing queries).
 src/LAMA/lazy_lns.rs        Sampled setting at t=2: min-error LNS that scores pairs on demand (no t=2
                             tables), then phase-2 sampling of distinct fully-consistent databases.
+src/LAMA/ortools_start.rs   Opt-in (`--features ortools`, `--ortools-start`): the pair LNS's start from OR-Tools CP-SAT.
+crates/cp_sat/              Copy of the KardinalAI `cp_sat` crate (git, v0.4.1) + solution/bound callbacks, stop flag,
+                            table constraints, stop-after-N enumeration, models > 2 GB. Only built with `ortools`.
 src/LAMA/translator.rs      Builds per-t-tuple tables of allowed plaintext assignments (process_t1,
                             process_cpsat_global for t>=2). Perfect setting only for t>=2 now.
 src/LAMA/mini_solver.rs     CpModel (tables + all-different) on Pumpkin: exhaustive enumeration
@@ -48,7 +51,7 @@ tests/integration.rs        End-to-end tests on small DBs. NOTE: end_to_end_samp
                             table-based sampled path itself, not lama_attack / lazy_lns.
 plotting/                   Python plots/tables for the paper (see "Plotting" below).
 run_me.sh                   Cluster driver (hopper): pull, build, submit missing configs, track resources.
-merge_runs.py               Merges the RUNS (4) runs of a 2D sampled config into <grid>/ (run_me.sh calls it).
+merge_runs.py               Merges the RUNS runs (RUNS > 1 only; default 1 since 2026-12-16) of a 2D sampled config into <grid>/ (run_me.sh calls it).
 delete_results.sh           Permanently deletes LAMa sampled results (limits/ only, <grid>/ + any leftover <grid>_run* dir +
                             archives) for -n names x -d dists x -p probs, and resets their run_me.sh history
                             (logs/run_me/resets.tsv) so they rerun fresh. -N dry run, -y no prompt.
@@ -140,6 +143,30 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
       SLURM_MEM_PER_NODE (run_lama_one.slurm passes it into the container as SINGULARITYENV_); unknown -> 1.
       Log line 't = 1 start: N parallel all-different-only Pumpkin solves (one model = X GB, ...)'. run_me.sh passes START_SECS if set. The user wants every
       solve to stay a Pumpkin CSP solve: do NOT add non-CSP shortcuts (e.g. a bipartite matching start).
+    - OR-Tools start (opt-in, since 2026-12-26, `--ortools-start`, src/LAMA/ortools_start.rs): replaces the Pumpkin
+      t = 1 start. CP-SAT solves the whole pair problem (all-different + one table per pair, allowed or forbidden
+      rows, whichever is shorter; no objective, first solution) with every record and pair within f x eps, for f
+      = 0.15, 0.2, ... 1 (`--ortools-levels`); the first f with a solution is the start. Any f <= 1 is a valid LAMa
+      database, and only the leakage is used. TIGHT f is what makes it good and cheap: plain eps gives an arbitrary
+      database (Spitz gaussian 30%: MSE ~120) and at 1-2% takes minutes and 40-110 GB; the true DB's worst pair is
+      only 0.16-0.48 x eps. Every restart then starts consistent and spends its 1500 steps improving
+      (stopping after 300 steps without progress was tried: 2x faster at 1-2%, but clearly worse databases). Nothing found / does not fit in memory -> the usual Pumpkin start. `--ortools-opt-secs` (default 0 =
+      off) also minimises the rounded error with CP-SAT first: no clear gain at 2-30%, costs memory.
+      CP-SAT memory = one model copy PER WORKER (~110 bytes per table row each): workers are sized from the memory
+      limit, and a watcher stops a level at 85% of it. 5D/6D pair tables (10^12+ rows) never fit -> Pumpkin start.
+      results `lns.ortools_level` / `ortools_secs` / `ortools_log`.
+      Measured 2026-12-26 (hopper, 16-32 CPUs, 20-min jobs; MSE = output 0 (lowest error) after the ONE grid
+      symmetry that best aligns the whole output to the truth (oracle; uniform runs commit to an orientation at
+      random, e.g. 1 of 3 Spitz uniform 2% runs was mirrored); plain = same code without the flag): Spitz 2% 410-590 s, best MSE 1-2 (plain: 770 s / MSE 149, or no consistent DB); Spitz 1%
+      770-1030 s, MSE 2-210 (plain 1190-1240 s, MSE 68-251); Shanghai/Paris/Manhattan/California gaussian 30%
+      310-410 s, MSE < 0.2 (plain: 1140-1510 s, MSE 0.5-9, Manhattan none). 4D grid 30%: 16/16 restarts consistent
+      in 2 min (Nov run: 1 restart in ~10 h). Big datasets need 64-150 GB for the start (California 1-2%: > 100 GB,
+      not tried beyond 150 GB); with less, it falls back to Pumpkin, which then behaves as plain.
+      Build: `ORTOOLS_PREFIX=<OR-Tools 9.15 dir> cargo build --release --features ortools`; at run time
+      LD_LIBRARY_PATH=<dir>/lib. The default build does not need OR-Tools.
+      On hopper: OR-Tools is in /scratch/dblackle/ortools (ORTOOLS_DIR). If it is there, build_bin.slurm builds with
+      the feature (snapshot name ends in _ortools), run_lama_one.slurm sets LD_LIBRARY_PATH, and run_me.sh passes
+      --ortools-start to every sampled run (ORTOOLS_START=0 = Pumpkin start). Not in special_highdim.sh.
     - phase 2: from a fully consistent database, `sample_neighbour` re-assigns a few random records to a
       DIFFERENT assignment keeping every touched pair within eps (values in shuffled order) and records
       every distinct database, until `--lns-outputs` (1000) are found or the deadline passes.
@@ -190,11 +217,6 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
     `50x50_run{1..4}/<name>/limits/`, each --lns-outputs 250 --require-consistent, merged round-robin
     (deduplicated, cut at 1000) by merge_runs.py into `50x50/<name>/limits/` (`merged_from`: databases used
     per run). Each run has its own query sample / eps and picks its own orientation (symmetry pick).
-    History: Dec 3 - Dec 9 ONE run per config. Nov 18 - Dec 2 there were 3 runs per config
-    in `50x50_run{1,2,3}` merged round-robin; on 2026-12-03 every merged result (55) was replaced by the ONE
-    run with the lowest oriented mean MSE to the TRUTH (user's choice; consistent runs first) and the other
-    copies deleted (one-off script promote_best_run.py, since removed). Those results carry
-    `promoted_from` (pick rule, MSE per run); the picks are in hopper logs/promote_best_run.tsv.
   - `archive_other_runs/<ts>/`: displaced results (keep-better);
   - `archive_pre_lns/`: results from the old sampled code, copied by run_me.sh before rerunning;
     `archive_short_runs/<ts>/`: pair-LNS runs that hit their deadline before 1000 outputs.
@@ -237,8 +259,11 @@ TIMEOUT -> 2x time (a run that hit its LNS deadline before 1000 outputs is NOT r
 (runs converge in < 1 h or stall). High-dim limits: nh 24 h, grid 2-3D 4 h, 4D 12 h,
 5D 24 h, 6D 48 h. The LNS gets
 85% of the limit minus 15 min, so jobs normally finish and write results. Re-run run_me.sh to resubmit
-whatever failed; it never deletes results. Since 2026-12-09 every 2D sampled config is RUNS = 4 runs
-(250 outputs each, --require-consistent; RUNS=1 = single run into 50x50/) merged by merge_runs.py once no run
+whatever failed; it never deletes results. Since 2026-12-16 the default is RUNS = 1: one run per 2D sampled
+config aiming at 1000 outputs (--require-consistent) straight into 50x50/ (a single run already beats Even Less /
+Remin in every config; merging 4 runs mixed their orientations under uniform and wrecked the convex-hull centroid).
+From 2026-12-09 to 12-16 every 2D sampled config was RUNS = 4 runs
+(250 outputs each, --require-consistent; RUNS=4 still does this) merged by merge_runs.py once no run
 is queued and every run has a result or gave up; noise and high-dim configs are ONE run aiming at 1000. A run
 with a (consistent) pair-LNS result is DONE whatever its count; no result / inconsistent is resubmitted, at
 most MAX_ATTEMPTS = 4 jobs (first + 3 retries) per run for OOM / TIMEOUT / crashes, and separately (2D only, since
@@ -274,27 +299,40 @@ dir, never on databases/ directly.
 
 Python needs numpy, scipy, matplotlib, tqdm (no system env has scipy; make a venv).
 - `main.py`: entry point; blocks for each figure are commented in/out. Constants: colors, labels, datasets.
+  `SCORE` ("mse" since 2026-12-18; "pairwise" Dec 15-18; DEFAULT_GRID "50x50") sets the convex-hull AND box plots' score:
+  "mse" = distance of each record to its true position; "pairwise" = data_loader.pairwise_mse, mean over record
+  pairs of (reconstructed distance - true distance)^2: shifts/rotations/reflections cost nothing (the 8 grid
+  symmetries uniform leakage cannot separate score the same), a wrong scale does. Convex plot: pairwise_mse of the
+  database formed by the per-record centroids / ball centres. Pairwise files get a _pairwise suffix.
+  build_box_data(workers=) scores boxes in parallel (pairwise is O(records^2) per database).
 - `data_loader.py`: loaders + `procrustes_align`, `calculate_mse` (mean squared Euclidean distance, not /dims),
   `compute_dataset_metrics` (Table II: per-record convex hull over candidates -> centroid / diameter-midpoint
-  MSE, divided by dims), `load_convex_mse_data(..., grid=, limits_grid=)`.
+  MSE, divided by dims; since 2026-12-15 the centroid is the MASS centroid = mean over all DBs, centroid="vertices"
+  = the old mean of the hull vertices), `load_convex_mse_data(..., grid=, limits_grid=)`.
+  It draws CONVEX_SAMPLES = 10000 placements per baseline run since 2026-12-18 (everything else: BASELINE_SAMPLES
+  = 1000; LAMa always = its saved DBs, <= 1000).
 - `working_rebuttal.py`: prints the rebuttal tables (items 1-5) as markdown; never estimates, prints MISSING.
   Since 2026-11-19 items 2b and 4 use 50x50 only (Even Less / Remin at 1-30% now exist there); item 1b (TV
   noise) is still 15x15, the only grid with noise runs. main.py's convex-hull figure is 50x50 too
   (plot_convex_mse xticks/ylim args; defaults reproduce the 15x15 paper figure).
   Item r5c (printed with r5): the realistic 50x50 TV sweep (p0.3_noise<tv>, attacker unaware) next to the
   noiseless 30% run: #DBs/consistent, true DB pairs outside eps, sym MSE; plus max_dist_err vs eps per TV.
-  DEFAULT since 2026-11-19 (oriented=True in build_box_data / load_convex_mse_data / lama_space /
-  baseline_space; working_rebuttal --baseline-space oriented): every method is TOLD ITS ORIENTATION, because
-  the 8 grid symmetries are indistinguishable from leakage (uniform: identical frequencies; low query %: mirror
-  images fit eps), so raw MSE mostly measured which mirror image a method landed in (LAMa won 47/107 raw).
-  LAMa: each output DB in its best of the 8 grid symmetries (orient_to_truth). Baselines: exact Procrustes
-  rotation/reflection (any angle, more than LAMa gets), then oriented_box_space samples every w x h box and
-  shift (scale/shift never from the truth). Result: LAMa wins 107/107 on mean MSE, hull centroid, hull
-  diameter and mass centroid. oriented=False / other --baseline-space = raw (appendix), described next.
+  Box and convex MSE plots (main.py `LAMA_ALIGN`, LAMa only): since 2026-12-24 every LAMa RUN is re-oriented as a
+  whole with the grid symmetry closest to LAMa's own 3% run 1 (`(3.0, 1)`; same dataset + distribution, no truth).
+  Runs inside a merged file are separated (`lama_run_indices`) and aligned one by one. Missing reference -> first 3%
+  run (50x50 cali uniform: run 2), else the 5% run (50x50 highway beta), with an `[ALIGN]` note. If the reference is
+  itself mirrored, all runs of that config are. Dec 18-24: gaussian/beta = closest to the TRUTH (`"truth"`, an
+  oracle), uniform = closest to the 5% run (`5.0`). `LAMA_ALIGN = {}` = as saved (Rust's `pick_symmetry`, leakage
+  only). Why align: 12 of the 36 gaussian/beta runs at 1/2/5% are mirrored although made with the Dec 13 symmetry code.
   Probabilistic tables (2b, 4), box plots and load_convex_mse_data: each method's 'reconstruction space' =
   LAMa's output DBs (<= 1000, as many as the run produced) vs 1000 DBs per baseline from
-  data_loader.fit_placement_space (DEFAULT since 2026-12-09; baseline_space(space="fit"), working_rebuttal
-  --baseline-space fit): raw embedding, random horizontal flip (+ 180 degrees = vertical flip, so none
+  data_loader.BASELINE_SPACE = "grid_extended" (DEFAULT since 2026-12-18, user's choice:
+  grid_extended_placement_space: reflection, 45-degree rotations, fitted in 0.1, 0.2, ..., 2.5 x the grid side (EXT_SCALES; up to 2.0 until 2026-12-20) (aspect
+  kept), shifts 0..N-1 right and up from the lower-left corner ONLY (user's choice, later on 2026-12-18: biased to the
+  upper-right; before, either edge per axis, -98..149); kept WHOLE if >= 1 record is on the grid, so off-grid
+  coordinates occur, 1..174 at 50x50). Dec 15-18 the default was "grid" (grid_placement_space, see
+  "old grid_placement_space" below; working_rebuttal --baseline-space grid). Until 2026-12-15 the default was
+  data_loader.fit_placement_space (baseline_space(space="fit"), working_rebuttal --baseline-space fit): raw embedding, random horizontal flip (+ 180 degrees = vertical flip, so none
   separately), rotation 0, 10, ..., 350 (10-degree steps since 2026-12-10;
   1-degree steps gave practically the same numbers), shift = pushed 0..N-1 cells from
   a random grid corner; the scale is NOT drawn on its own, it is the largest that still fits after the shift
@@ -319,17 +357,8 @@ Python needs numpy, scipy, matplotlib, tqdm (no system env has scipy; make a ven
   components; r = 1 for all six datasets at 50x50). Not a re-run of their attack; no single best guess.
   `plot_falzon_guarantees.py` reuses LAMa's histogram for gaussian/beta in the "Without Guarantees" panels.
 - `print_noise_table.py`: TV-noise tables (15x15, p=1, exact frequencies, one run per cell, noise seed 1337).
+- `plot_histograms.py`: 50x50, 100% queries. Baselines = EVERY distinct placement of `HIST_SPACE` (not 1000 draws):
+  "grid_extended" since 2026-12-18 (data_loader.grid_extended_placement_mses, 1M placements right / up, ~790-860K distinct with
+  >= 1 record on the grid, MSE up to ~20K); before: "fit" (fit_placement_mses, MSE up to ~2.2K; still in HIST_SPACES).
+  Cached JSONs whose `_meta` differs are rebuilt.
 - Others: grid-vs-MSE, box plots, histograms, running time, spatial reconstructions (names say what).
-
-## Nov-17 sweep outcome (checked 2026-11-18)
-
-~45 configs reached 1000 consistent DBs (mostly spitz/drink, small p; busstop/shopparis some). The rest:
-start-solve failure (fixed above) or stalled. Convergence gets HARDER with more queries (tighter eps): at
-20-30% cali/highway/shopparis best restarts were 2.5k-85k pairs outside eps. true_db_in_output is False
-everywhere. `bash run_me.sh status` only lists configs for the PROBS/HIGHDIM it is given.
-
-## Rebuttal status (2026-11-17)
-
-Items 1-3 answered from existing data (working_rebuttal.py). Item 4: 15x15 1/2/5% LAMa and 30x30 never run;
-50x50 sweep submitted via run_me.sh; baselines at 50x50 for <100% do not exist (baseline code not in this
-repo). Item 5 (correlated queries) not implemented: needs a new sampler in sample_percent_responses.

@@ -14,6 +14,10 @@
 #   DRY_RUN=1 bash run_me.sh          # show what it would submit, change nothing
 #   AUTO_RESET=0 bash run_me.sh       # do NOT give 2D runs that gave up (no consistent DB) a fresh set of attempts
 #   PROBS="0.01 0.05" DISTS=uniform bash run_me.sh   # narrow the sweep
+#   ORTOOLS_START=0 bash run_me.sh    # sampled runs WITHOUT --ortools-start (default: with it whenever OR-Tools is
+#                                     # installed at ORTOOLS_DIR, /scratch/dblackle/ortools; build_bin.slurm then
+#                                     # builds with --features ortools). It only changes how the first database is
+#                                     # found; without it (or if it does not fit in memory) the Pumpkin start is used
 #   NOISE=1 bash run_me.sh            # also the sampled TV-noise sweep on GRID_2D (NOISE_PROBS="0.05",
 #                                     # same RUNS pipeline and 30m -> 4h -> 4h schedule as clean 2D)
 #   NOISE=only bash run_me.sh spitz   # only the noise sweep (here: only spitz)
@@ -113,6 +117,10 @@ PERFECT_MEM_GB="${PERFECT_MEM_GB:-16}"     # noiseless p = 1 (--lazy-pairs peaks
 PERFECT_TIME_H="${PERFECT_TIME_H:-4}"      # first attempt; TIMEOUT doubles it
 PERFECT_CPUS="${PERFECT_CPUS:-16}"
 MAX_SOLUTIONS="${MAX_SOLUTIONS:-0}"        # perfect setting (--query-percent 1.0) cap (0 = unlimited)
+# OR-Tools start for sampled runs (--ortools-start, since 2026-12-26): on if OR-Tools is installed at ORTOOLS_DIR
+ORTOOLS_DIR="${ORTOOLS_DIR:-/scratch/dblackle/ortools}"
+ORTOOLS_START="${ORTOOLS_START:-1}"
+[[ -f "$ORTOOLS_DIR/include/ortools/sat/cp_model.h" ]] || ORTOOLS_START=0
 
 # ---------------------------------------------------------------- resources
 # Measured: Spitz 50x50_pad10 (70x70, 6.18M queries) peaks at 5.9 GB, nearly all of it the query
@@ -427,7 +435,8 @@ main() {
         local why=""
         if [[ -n "${REBUILD:-}" ]]; then why="REBUILD=1"
         elif [[ ! -x bin/lama ]]; then why="no bin/lama"
-        elif [[ -n "$(find src Cargo.toml Cargo.lock -newer "$(readlink -f bin/lama)" -print -quit 2>/dev/null)" ]]; then why="older than the Rust code"
+        elif [[ -n "$(find src crates Cargo.toml Cargo.lock -newer "$(readlink -f bin/lama)" -print -quit 2>/dev/null)" ]]; then why="older than the Rust code"
+        elif [[ "$ORTOOLS_START" != 0 && "$(readlink bin/lama)" != *_ortools ]]; then why="built without OR-Tools"
         fi
         local building; building=$(squeue -u "$USER" -h -n LAMA_build -o %i | head -1)
         if [[ -n "$building" ]]; then
@@ -564,6 +573,8 @@ main() {
             [[ "$dim" == 2 ]] && args+=" --require-consistent"
             # --start-secs: t = 1 start budget (60 s objective solve, then all-different-only with the rest, >= 60 s)
             [[ -n "${START_SECS:-}" ]] && args+=" --start-secs $START_SECS"
+            # the first database from OR-Tools CP-SAT at a tightened epsilon (falls back to Pumpkin by itself)
+            [[ "$ORTOOLS_START" != 0 ]] && args+=" --ortools-start"
             # sampled noise: same pair LNS, queries drawn from the noisy distribution, attacker unaware
             [[ "$noise" != 0 ]] && args+=" --dist-noise $noise"
         fi

@@ -23,6 +23,10 @@ if [ ! -x "$BIN" ]; then
     echo "No binary at bin/lama: run build_bin.slurm (run_me.sh does it for you)." >&2
     exit 1
 fi
+# a binary built with OR-Tools (build_bin.slurm names it *_ortools) loads its shared libraries from there
+if [[ "$BIN" == *_ortools ]]; then
+    export SINGULARITYENV_LD_LIBRARY_PATH="${ORTOOLS_DIR:-/scratch/dblackle/ortools}/lib"
+fi
 echo "host:   $(hostname)"
 echo "binary: $BIN"
 echo "args:   $LAMA_ARGS"

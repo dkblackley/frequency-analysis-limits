@@ -22,6 +22,19 @@ module load hosts/hopper
 module load singularity
 
 CONTAINER="/scratch/dblackle/rust_env.sif"
+# OR-Tools 9.15 (the C++ release, unpacked): if it is there the binary is built with --features ortools
+# (--ortools-start, src/LAMA/ortools_start.rs) and the snapshot name ends in _ortools, so run_me.sh knows
+ORTOOLS_DIR="${ORTOOLS_DIR:-/scratch/dblackle/ortools}"
+FEATURES=()
+SUFFIX=""
+if [ -f "$ORTOOLS_DIR/include/ortools/sat/cp_model.h" ]; then
+    FEATURES=(--features ortools)
+    SUFFIX="_ortools"
+    export SINGULARITYENV_ORTOOLS_PREFIX="$ORTOOLS_DIR"
+    echo "OR-Tools: $ORTOOLS_DIR (building with --features ortools)"
+else
+    echo "OR-Tools: not found at $ORTOOLS_DIR (building without --ortools-start)"
+fi
 # Writable cargo home for the crate registry/git cache (the .sif is read-only).
 CARGO_CACHE="/scratch/dblackle/cargo_home"
 
@@ -50,7 +63,7 @@ singularity exec \
     cargo build \
         --jobs "$SLURM_CPUS_PER_TASK" \
         --bin frequency_analysis_limits \
-        --release
+        --release "${FEATURES[@]}"
 
 BIN="$SLURM_SUBMIT_DIR/target/release/frequency_analysis_limits"
 if [ ! -x "$BIN" ]; then
@@ -63,7 +76,7 @@ echo "Build finished: $BIN"
 # symlink switched atomically, so a rebuild never replaces a file a running job is paging in
 # (on NFS that kills it with SIGBUS). Old snapshots stay until you delete them.
 mkdir -p bin
-SNAP="lama_$(date +%Y%m%d_%H%M%S)_$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
+SNAP="lama_$(date +%Y%m%d_%H%M%S)_$(git rev-parse --short HEAD 2>/dev/null || echo nogit)$SUFFIX"
 cp "$BIN" "bin/$SNAP"
 ln -sfn "$SNAP" bin/lama.tmp && mv -T bin/lama.tmp bin/lama
 echo "Snapshot: bin/$SNAP (bin/lama -> it)"

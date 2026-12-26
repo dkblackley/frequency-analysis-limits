@@ -97,7 +97,7 @@ Falzon et al. is constructed analytically in Python.
 - `globals_vars.py`: `FONT_SIZE = 100`, `format_db_name`, `format_y_axis`.
 - `data_loader.py`: Loaders, Welzl smallest-enclosing-ball (`min_enclosing_ball`, 2D & nD), metrics
   (`calculate_mse`, `compute_dataset_metrics`, `mass_centroid_mse`), and baseline placement spaces
-  (`fit_placement_space` [default], `grid_placement_space`, legacy `generate_sampled_reconstructions`,
+  (`grid_extended_placement_space` [default], `grid_placement_space`, `fit_placement_space`, legacy `generate_sampled_reconstructions`,
   `procrustes_align`).
 - `falzon.py` / `test_falzon.py`: Analytical Falzon et al. equivalence class `E(D)` (`4 * 2^r` DBs,
   exact up to `2^20`, else sampled) and brute-force verification.
@@ -184,7 +184,9 @@ Falzon et al. is constructed analytically in Python.
     by `d`**).
 - **Orientation & baseline spaces**: Python never reorients LAMa outputs (scored strictly as saved;
   orientation is chosen leakage-only by Rust's `pick_symmetry`). Baselines are evaluated without
-  plaintext via `fit_placement_space` (default: 1000 placements with random flip, 10° rotation steps,
+  plaintext via `grid_extended_placement_space` (default: 1000 placements with random flip, 45° rotation
+  steps, fitted in 0.1-2.5 x the grid side, whole-cell shifts right / up only, kept if >= 1 record is on the grid),
+  `fit_placement_space` (random flip, 3° rotation steps,
   uniform grid shift, largest aspect-preserving scale that fits `[1, n]^2`, random corner anchor) or
   8-orientation `bbox_align_candidates` (rebuttal `r1–r2`). Note `data_loader.procrustes_align`
   enforces `det(R) = +1` (no reflections; `working_rebuttal.py::procrustes_mse` manually checks a

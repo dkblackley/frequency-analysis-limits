@@ -56,7 +56,7 @@ if [[ "${SYNC_REMIN:-1}" != 0 ]]; then
     for f in "$REMIN_LOCAL"/*.json; do
       [[ -f "$f" ]] || continue
       base=$(basename "$f")
-      if [[ "$base" =~ ^(busstop|shopparis|cali|drink|highway|spitz)_prob[0-9.]+_(uniform|gaussian|beta)_(50x50_pad[0-9]+|50x50)(_results)?_(classic|even_less)\.json$ ]]; then
+      if [[ "$base" =~ ^(busstop|shopparis|cali|drink|highway|spitz|nh)_prob[0-9.]+_(uniform|gaussian|beta)_(50x50_pad[0-9]+|50x50|16x16)(_results)?_(classic|even_less)\.json$ ]]; then
         db="${BASH_REMATCH[1]}"
         grid="${BASH_REMATCH[3]}"
         tag="${BASH_REMATCH[5]}"
@@ -64,6 +64,12 @@ if [[ "${SYNC_REMIN:-1}" != 0 ]]; then
         [[ "$tag" == "even_less" ]] && method="even_less"
         dest_dir="databases/${grid}/${db}/${method}"
         dest="${dest_dir}/${base}"
+        # REMIN-edit names the 3D nh runs 16x16; here (and in plotting/) that grid is 16x16x14
+        if [[ "$grid" == 16x16 ]]; then
+          [[ "$db" == nh ]] || continue
+          dest_dir="databases/16x16x14/nh/${method}"
+          dest="${dest_dir}/${base/_16x16_/_16x16x14_}"
+        fi
         if [[ ! -f "$dest" || "$f" -nt "$dest" ]]; then
           if (( is_dry )); then
             echo "would copy $f -> $dest"

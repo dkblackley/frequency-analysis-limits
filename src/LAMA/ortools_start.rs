@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 /// Bytes of memory per table row, measured (model + presolve + search, 50x50 at 1-30%)
 const BYTES_PER_ROW: f64 = 150.0;
-/// CP-SAT gives every worker its own copy of the model: measured ~55-110 bytes per row PER WORKER at peak
-/// (Spitz 50x50 uniform 1%, 1.4e7 rows, 16 workers: 24 GB; California uniform 30%, 4.8e7 rows: 43 GB)
+/// CP-SAT gives every worker its own copy of the model: up to ~55-110 bytes per row PER WORKER at peak
+/// (Spitz 50x50 uniform 1%, 1.4e7 rows, 16 workers: 24 GB; California uniform 30%, 4.8e7 rows: 43 GB), but
+/// < 6 for the 4D grid at 30%: only used to choose the number of workers (at least 1)
 const BYTES_PER_ROW_PER_WORKER: f64 = 110.0;
 /// Same for the optimisation model (3 columns, cost variables): Spitz 50x50 30%, 3.1e7 rows, 16 GB
 const BYTES_PER_COST_ROW: f64 = 550.0;
@@ -132,23 +133,23 @@ impl PairLns<'_> {
                 summary.ortools_log.push(format!("{f}: a record has no value within {f} x eps"));
                 continue;
             }
-            // Memory check before storing anything (5D / 6D: 10^12 - 10^15 combinations, never fits), and as
-            // many workers as fit: the tables once, plus a model copy per worker
+            // Memory check before storing anything (5D / 6D: 10^12 - 10^15 combinations, never fits): the
+            // tables must fit. Workers: as many model copies as fit by BYTES_PER_ROW_PER_WORKER, but at least one
+            // (that estimate is the worst measured case: 4D grid 30% needed < 6 bytes per row per worker, 16
+            // workers, 1.2e8 rows, 10.8 GB in all; refusing a level on it lost the 4D start). The watcher in
+            // solve_within_memory stops a level whose search grows too much.
             let mut workers = threads;
             if let Some(l) = limit {
                 let rows = self.estimate_rows(&cand, cap);
                 let room = 0.7 * l as f64 - super::rss_bytes() as f64 - rows * BYTES_PER_ROW;
-                let fit = (room / (rows * BYTES_PER_ROW_PER_WORKER).max(1.0)).floor();
-                if fit < 1.0 {
-                    let msg = format!(
-                        "{f}: ~{rows:.1e} table rows need ~{:.0} GB with one worker, too much for the memory limit",
-                        rows * (BYTES_PER_ROW + BYTES_PER_ROW_PER_WORKER) / 1e9
-                    );
+                if room < 0.0 {
+                    let msg = format!("{f}: ~{rows:.1e} table rows need ~{:.0} GB, too much for the memory limit", rows * BYTES_PER_ROW / 1e9);
                     warn!("OR-Tools start: {msg}; looser levels are larger, stopping here");
                     summary.ortools_log.push(msg);
                     break;
                 }
-                workers = workers.min(fit as i32);
+                let fit = (room / (rows * BYTES_PER_ROW_PER_WORKER).max(1.0)).floor();
+                workers = workers.min(fit.max(1.0) as i32);
             }
             let pairs: Vec<(usize, usize)> = (0..self.n).flat_map(|i| (i + 1..self.n).map(move |j| (i, j))).collect();
             let mut m = CpModelBuilder::default();

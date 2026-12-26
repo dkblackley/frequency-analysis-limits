@@ -152,8 +152,9 @@ figures/                    Intermediate JSON for figures (mostly not on the lap
       only 0.16-0.48 x eps. Every restart then starts consistent and spends its 1500 steps improving
       (stopping after 300 steps without progress was tried: 2x faster at 1-2%, but clearly worse databases). Nothing found / does not fit in memory -> the usual Pumpkin start. `--ortools-opt-secs` (default 0 =
       off) also minimises the rounded error with CP-SAT first: no clear gain at 2-30%, costs memory.
-      CP-SAT memory = one model copy PER WORKER (~110 bytes per table row each): workers are sized from the memory
-      limit, and a watcher stops a level at 85% of it. 5D/6D pair tables (10^12+ rows) never fit -> Pumpkin start.
+      CP-SAT memory = the tables (~150 bytes per row; a level whose tables do not fit in 70% of the limit is skipped) +
+      a model copy PER WORKER (5-110 bytes per row each, depends on the problem): workers sized from the worst case,
+      at least 1, and a watcher stops a level at 85% of the limit. 5D/6D pair tables (10^12+ rows) never fit -> Pumpkin start.
       results `lns.ortools_level` / `ortools_secs` / `ortools_log`.
       Measured 2026-12-26 (hopper, 16-32 CPUs, 20-min jobs; MSE = output 0 (lowest error) after the ONE grid
       symmetry that best aligns the whole output to the truth (oracle; uniform runs commit to an orientation at

@@ -216,6 +216,7 @@ configs() {
     done
     if [[ "${HIGHDIM:-0}" == 1 ]]; then
         for p in "${HIGHDIM_PROBS_ARR[@]}"; do
+            # 4D: 48 GB so the OR-Tools start's pair tables fit (1.2e8 rows at 30%; with 8 GB it falls back to Pumpkin)
             # nh/grid <=5D: the query distribution is <= 4M queries, a few GB. 6D is 86M queries (old runs
             # needed hundreds of GB just for that), and its search is likely too slow to converge in time.
             # times from the 2026-11-17 runs: nh used all of 12 h, 4D all of 4 h (367 of 1000 outputs),
@@ -225,7 +226,7 @@ configs() {
             for dim in 2 3 4 5 6; do
                 dir=$(printf '6%.0s' $(seq 1 "$dim") | sed 's/./&x/g; s/x$//')
                 if [[ $dim -le 3 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 8 4 16 0"
-                elif [[ $dim -eq 4 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 8 12 16 0"
+                elif [[ $dim -eq 4 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 48 12 16 0"
                 elif [[ $dim -eq 5 ]]; then echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 32 24 32 0"
                 else echo "grid${dim}d_${HIGHDIM_DIST}_p${p}@$dir grid $dir $dim $HIGHDIM_DIST $p 600 48 48 0"; fi
             done

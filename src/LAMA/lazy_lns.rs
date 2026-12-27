@@ -47,6 +47,7 @@ mod ortools_start;
 
 pub type Validator<'a> = dyn Fn(&[i64], &[i64]) -> (bool, f64) + Sync + 'a;
 pub type ObservedFn<'a> = dyn Fn(&[i64]) -> f64 + Sync + 'a;
+pub type ExpectedFn<'a> = dyn Fn(&[i64]) -> f64 + Sync + 'a;
 
 /// Search budget. Defaults match `CpModel::sampled_reconstructions`.
 #[derive(Clone, Debug)]
@@ -252,6 +253,7 @@ pub struct PairLns<'a> {
     t1_cost: Vec<FxHashMap<i64, i64>>,
     validate: &'a Validator<'a>,
     observed: Option<&'a ObservedFn<'a>>,
+    expected: Option<&'a ExpectedFn<'a>>,
 }
 
 impl<'a> PairLns<'a> {
@@ -281,7 +283,7 @@ impl<'a> PairLns<'a> {
             candidates[var].sort_unstable();
             candidates[var].dedup();
         }
-        Self { n, enc: enc_of_var, candidates, t1_cost, validate, observed: None }
+        Self { n, enc: enc_of_var, candidates, t1_cost, validate, observed: None, expected: None }
     }
 
     /// Attach observed enclosing-probability lookup (enables sparse backbone + Bernstein scaling in OR-Tools).
@@ -290,9 +292,20 @@ impl<'a> PairLns<'a> {
         self
     }
 
+    /// Attach expected enclosing-probability lookup (enables exact distribution symmetry breaking in OR-Tools).
+    pub fn with_expected(mut self, expected: &'a ExpectedFn<'a>) -> Self {
+        self.expected = Some(expected);
+        self
+    }
+
     #[cfg_attr(not(feature = "ortools"), allow(dead_code))]
     pub(super) fn obs_prob(&self, enc_tuple: &[i64]) -> Option<f64> {
         self.observed.map(|f| f(enc_tuple))
+    }
+
+    #[cfg_attr(not(feature = "ortools"), allow(dead_code))]
+    pub(super) fn exp_prob(&self, vals: &[i64]) -> Option<f64> {
+        self.expected.map(|f| f(vals))
     }
 
     fn cost_of(err: f64) -> i64 {
@@ -429,7 +442,8 @@ impl<'a> PairLns<'a> {
             summary.best_total_error = out[0].total_error;
             summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
             if !cfg.value_symmetries.is_empty() && !out.is_empty() {
-                out = self.pick_symmetry(out, cfg, &mut summary);
+                // Do not top up OR-Tools outputs with a full-eps random walk (keeps only the tight level's DBs).
+                out = self.pick_symmetry(out, cfg, &mut summary, false);
                 summary.output_is_consistent = out[0].total_error < Self::OUTSIDE_EPSILON;
                 summary.best_total_error = out[0].total_error;
                 summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
@@ -823,7 +837,7 @@ impl<'a> PairLns<'a> {
         };
         out.truncate(cfg.target_outputs);
         if !cfg.value_symmetries.is_empty() && !out.is_empty() {
-            out = self.pick_symmetry(out, cfg, &mut summary);
+            out = self.pick_symmetry(out, cfg, &mut summary, true);
             summary.output_is_consistent = out[0].total_error < Self::OUTSIDE_EPSILON;
             summary.best_total_error = out[0].total_error;
             summary.best_pairs_outside = out[0].total_error / Self::OUTSIDE_EPSILON;
@@ -858,6 +872,7 @@ impl<'a> PairLns<'a> {
         out: Vec<ScoredReconstruction>,
         cfg: &LnsConfig,
         summary: &mut LnsSummary,
+        top_up: bool,
     ) -> Vec<ScoredReconstruction> {
         let t0 = Instant::now();
         let polish_until = t0 + Duration::from_secs_f64(cfg.symmetry_secs / 2.0);
@@ -922,10 +937,10 @@ impl<'a> PairLns<'a> {
         summary.symmetry_dropped = n_old - result.len();
         result.push(ScoredReconstruction { assignment: winner.clone(), total_error: w_err });
 
-        // collect more around the winner (phase 2's walk) if it is consistent and there is room
+        // collect more around the winner (phase 2's walk) if enabled, consistent, and there is room
         let mut seen: HashSet<Vec<i64>> = result.iter().map(|r| r.assignment.clone()).collect();
         let before = seen.len();
-        if w_err < Self::OUTSIDE_EPSILON && seen.len() < cfg.target_outputs {
+        if top_up && w_err < Self::OUTSIDE_EPSILON && seen.len() < cfg.target_outputs {
             let mut rng = rand::rngs::StdRng::seed_from_u64(2_000_003);
             let mut a = winner.clone();
             let mut total = w_err;

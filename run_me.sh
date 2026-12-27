@@ -137,7 +137,7 @@ ORTOOLS_START="${ORTOOLS_START:-1}"
 # busstop/cali at 1% uniform need ~5.6-7.6 GB for tables (+ base). Ask 24G so opt fits on attempt 1.
 CPUS_2D="${CPUS_2D:-8}"
 CPUS_HIGHDIM="${CPUS_HIGHDIM:-8}"
-MEM_2D_GB="${MEM_2D_GB:-24}"
+MEM_2D_GB="${MEM_2D_GB:-32}"
 OUTPUTS="${OUTPUTS:-1000}"   # distinct consistent databases per config (--lns-outputs; per run: OUTPUTS/RUNS)
 RUNS="${RUNS:-1}"            # runs per 2D sampled config; 1 (default since 2026-12-16) = single run into <grid>/,
                              # > 1 = runs in <grid>_run<k>/ merged into <grid>/ (was 4)
@@ -240,35 +240,37 @@ highdim_configs() {
     for hd in "${HIGHDIM_DISTS_ARR[@]}"; do
         for p in "${HIGHDIM_PROBS_ARR[@]}"; do
             # Measured backbone sizes (Bernstein k=8 + chunked OR-Tools presolve):
-            #   nh (3D, n=1349): 1.5M-15.5M rows (0.8-8.5 GB opt + ~6 GB base) -> 32G / 4h / 8cpu (normal)
+            #   nh (3D, n=1349): 48G (p >= 2%) / 64G (p < 2%) / 4h / 8cpu (normal)
             #   grid2d (n=11): tiny -> 8G / 0.5h / 8cpu (normal)
-            #   grid3d (n=65): up to ~11 GB 3-col opt at 1% unif -> 16G / 1h / 8cpu (normal)
-            #   grid4d (n=443): 5% shrinks 26x via chunked presolve (~0.15 GB) -> 16G/2h/8cpu;
-            #                   2% feas ~12 GB -> 48G/4h/8cpu; 1% feas ~19 GB -> 64G/6h/8cpu (all normal!)
-            #   grid5d (n=2679): 5%/2% opt ~23-29 GB + ~15 GB base -> 80G/12h/8cpu;
-            #                    1% feas ~35 GB + ~15 GB base -> 128G/16h/8cpu (all normal!)
-            #   grid6d (n=16308): base query dist + FreqTables 220-400 GB on hopper -> 512G/48h/8cpu (bigmem)
-            echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 32 4 $CPUS_HIGHDIM 0"
+            #   grid3d (n=65): up to ~11 GB 3-col opt at 1% unif -> 24G / 1h / 8cpu (normal)
+            #   grid4d (n=443): 5% -> 48G/2h/8cpu; 2% -> 64G/4h/8cpu; 1% -> 96G/6h/8cpu (all normal!)
+            #   grid5d (n=2679): 5%/2% -> 128G/12h/8cpu; 1% -> 160G/16h/8cpu (all normal!)
+            #   grid6d (n=16308): base drops ~218 GB after freeing query HashMaps in mod.rs -> 512G/48h/8cpu (bigmem)
+            if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
+                echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 48 4 $CPUS_HIGHDIM 0"
+            else
+                echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 64 4 $CPUS_HIGHDIM 0"
+            fi
             local dim dir
             for dim in 2 3 4 5 6; do
                 dir=$(printf '6%.0s' $(seq 1 "$dim") | sed 's/./&x/g; s/x$//')
                 if [[ $dim -eq 2 ]]; then
                     echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 8 0.5 $CPUS_HIGHDIM 0"
                 elif [[ $dim -eq 3 ]]; then
-                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 1 $CPUS_HIGHDIM 0"
+                    echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 24 1 $CPUS_HIGHDIM 0"
                 elif [[ $dim -eq 4 ]]; then
                     if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.05) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 16 2 $CPUS_HIGHDIM 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 48 2 $CPUS_HIGHDIM 0"
                     elif awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 48 4 $CPUS_HIGHDIM 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 64 4 $CPUS_HIGHDIM 0"
                     else
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 64 6 $CPUS_HIGHDIM 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 96 6 $CPUS_HIGHDIM 0"
                     fi
                 elif [[ $dim -eq 5 ]]; then
                     if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 80 12 $CPUS_HIGHDIM 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 128 12 $CPUS_HIGHDIM 0"
                     else
-                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 128 16 $CPUS_HIGHDIM 0"
+                        echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 160 16 $CPUS_HIGHDIM 0"
                     fi
                 else
                     echo "grid${dim}d_${hd}_p${p}@$dir grid $dir $dim $hd $p 512 48 $CPUS_HIGHDIM 0"

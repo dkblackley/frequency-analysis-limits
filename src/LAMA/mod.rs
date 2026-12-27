@@ -294,16 +294,13 @@ pub fn lama_attack(
     let (low_pair, high_pair) = loaded_db.get_dom_pair();
     let largest_possible_val: i64 = flatten_nd(&high_pair, &high_pair, &low_pair);
     // The selector holds the TRUE query distribution (noisy if dist_noise > 0)
-    let selector = Selector::new_with_noise(dist, &loaded_db, *dist_noise);
+    let mut selector = Some(Selector::new_with_noise(dist, &loaded_db, *dist_noise));
     // The attacker's model of the distribution: the noiseless one
-    let attacker_dist = if *dist_noise > 0.0 {
+    let mut attacker_dist = if *dist_noise > 0.0 {
         // Same pairs (same order) as the selector: get_dom_pairs' order is not deterministic and
         // the Gaussian/Beta weights are assigned by index into this vec
-        Some(QueryDistribution::new(
-            selector.query_distribution.pairs.clone(),
-            &loaded_db,
-            dist.parse().unwrap(),
-        ))
+        let pairs = selector.as_ref().unwrap().query_distribution.pairs.clone();
+        Some(QueryDistribution::new(pairs, &loaded_db, dist.parse().unwrap()))
     } else {
         None
     };
@@ -319,6 +316,8 @@ pub fn lama_attack(
     debug!(
         "Largest possible value is {largest_possible_val}, working with {} dompairs",
         selector
+            .as_ref()
+            .unwrap()
             .query_distribution
             .dom_pair_to_known_raw_weight
             .len()
@@ -344,18 +343,17 @@ pub fn lama_attack(
         translator.set_max_solutions(Some(sampled_search.max_solutions));
     }
 
-    let query_dist_ref = &selector.query_distribution;
-    let attacker_dist_ref = attacker_dist.as_ref().unwrap_or(query_dist_ref);
-
     // How far the attacker's expected probabilities actually are from the truth (bounded by dist_noise).
     // Perfect setting: the attacker is assumed to know this bound, so it is epsilon. Sampled setting: the
     // noise is unknown to the attacker (it just sits on the query distribution), so epsilon is the VC
     // bound alone; max_dist_err is only recorded in the results.
     let max_dist_err = if *dist_noise > 0.0 {
-        let max_dist_err = query_dist_ref
+        let qd = &selector.as_ref().unwrap().query_distribution;
+        let ad = attacker_dist.as_ref().unwrap_or(qd);
+        let max_dist_err = qd
             .mbq_to_cumulative_prob
             .iter()
-            .map(|(mbq, p)| (p - attacker_dist_ref.cumulative_prob_lookup(mbq)).abs())
+            .map(|(mbq, p)| (p - ad.cumulative_prob_lookup(mbq)).abs())
             .fold(0.0, f64::max);
         info!("Distribution noise {dist_noise}: largest actual error in any enclosing probability is {max_dist_err}");
         max_dist_err
@@ -367,24 +365,22 @@ pub fn lama_attack(
     let coords: Vec<Record> = (0..=largest_possible_val)
         .map(|v| unflatten_nd(v, &high_pair, &low_pair))
         .collect();
-    let coords_ref = &coords;
-
-    let get_expected_prob = |plaintexts: &[i64]| -> f64 {
-        attacker_dist_ref.cumulative_prob_lookup(&mbq_of(plaintexts, coords_ref))
-    };
 
     let eps;
     let delta = 0.1; // fix to 90% confidence
     let num_queries;
 
     // Observed frequency per MBQ (from the sampled queries, or the true distribution when every query is seen)
-    let observed_of_mbq: Box<dyn Sync + Send + Fn(&DomPair) -> f64 + '_>;
+    let mut freq_fallback_maps: Option<(FxHashMap<DomPair, usize>, Vec<f64>)> = None;
+    let freq: Option<freq_tables::FreqTables>;
 
     if *query_percent != 1.0 {
         // we're going to sample. (The all-possible-responses argument is unused by the sampler and
         // was the single biggest allocation in high dimensions, so it is no longer computed.)
-        let (observed_queries, _responses, epsil) =
-            selector.sample_percent_responses(*query_percent, delta, &Vec::new());
+        let (observed_queries, _responses, epsil) = selector
+            .as_ref()
+            .unwrap()
+            .sample_percent_responses(*query_percent, delta, &Vec::new());
         // Sampling error only: the attacker does not know the distribution is noisy
         eps = epsil;
         if *dist_noise > 0.0 {
@@ -397,7 +393,9 @@ pub fn lama_attack(
         // Observed frequency of an MBQ = fraction of the sampled queries enclosing it. Exactly the old
         // per-pair count, but as one prefix sum over the histogram of sampled queries
         // (O(#pairs * dims) instead of O(#pairs * #sampled queries)).
-        let all_dompairs = &query_dist_ref.pairs;
+        let qd = &selector.as_ref().unwrap().query_distribution;
+        let ad = attacker_dist.as_ref().unwrap_or(qd);
+        let all_dompairs = &qd.pairs;
         let pair_index: FxHashMap<&DomPair, usize> =
             all_dompairs.iter().enumerate().map(|(i, p)| (p, i)).collect();
         let mut hist = vec![0.0; all_dompairs.len()];
@@ -409,9 +407,43 @@ pub fn lama_attack(
             .into_iter()
             .map(|c| c / queries_len)
             .collect();
+        drop(hist);
         drop(observed_queries);
 
-        observed_of_mbq = Box::new(move |mbq: &DomPair| -> f64 { pair_index.get(mbq).map_or(0.0, |&i| observed[i]) });
+        let t0 = Instant::now();
+        let records = loaded_db.get_universe();
+        let obs_lookup = |mbq: &DomPair| -> f64 { pair_index.get(mbq).map_or(0.0, |&i| observed[i]) };
+        let exp_lookup = |mbq: &DomPair| -> f64 { ad.cumulative_prob_lookup(mbq) };
+        let slow_obs = |enc_tuple: &[i64]| -> f64 { obs_lookup(&mbq_of(enc_tuple, &coords)) };
+        let slow_exp = |plaintexts: &[i64]| -> f64 { exp_lookup(&mbq_of(plaintexts, &coords)) };
+        let tables = freq_tables::FreqTables::build(
+            &low_pair,
+            &high_pair,
+            largest_possible_val,
+            &records,
+            &obs_lookup,
+            &exp_lookup,
+        );
+        match tables.check_against(&records, &slow_obs, &slow_exp, 20_000) {
+            Ok(()) => {
+                info!(
+                    "Frequency tables built in {:.1}s ({}); 20000 sampled checks match the lookups",
+                    t0.elapsed().as_secs_f64(),
+                    tables.describe()
+                );
+                freq = Some(tables);
+            }
+            Err(e) => {
+                error!("Frequency tables differ from the lookups ({e}); using the slower lookups");
+                let pair_index_owned: FxHashMap<DomPair, usize> = all_dompairs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.clone(), i))
+                    .collect();
+                freq_fallback_maps = Some((pair_index_owned, observed));
+                freq = None;
+            }
+        }
     } else {
         eps = max_dist_err;
         // How many queries can we do? A query is a hyperrectangle, The total number of hyper rectangles
@@ -423,36 +455,80 @@ pub fn lama_attack(
         }
         num_queries = total as usize;
 
-        observed_of_mbq = Box::new(move |mbq: &DomPair| -> f64 { query_dist_ref.cumulative_prob_lookup(mbq) });
+        let t0 = Instant::now();
+        let records = loaded_db.get_universe();
+        let qd = &selector.as_ref().unwrap().query_distribution;
+        let ad = attacker_dist.as_ref().unwrap_or(qd);
+        let obs_lookup = |mbq: &DomPair| -> f64 { qd.cumulative_prob_lookup(mbq) };
+        let exp_lookup = |mbq: &DomPair| -> f64 { ad.cumulative_prob_lookup(mbq) };
+        let slow_obs = |enc_tuple: &[i64]| -> f64 { obs_lookup(&mbq_of(enc_tuple, &coords)) };
+        let slow_exp = |plaintexts: &[i64]| -> f64 { exp_lookup(&mbq_of(plaintexts, &coords)) };
+        let tables = freq_tables::FreqTables::build(
+            &low_pair,
+            &high_pair,
+            largest_possible_val,
+            &records,
+            &obs_lookup,
+            &exp_lookup,
+        );
+        match tables.check_against(&records, &slow_obs, &slow_exp, 20_000) {
+            Ok(()) => {
+                info!(
+                    "Frequency tables built in {:.1}s ({}); 20000 sampled checks match the lookups",
+                    t0.elapsed().as_secs_f64(),
+                    tables.describe()
+                );
+                freq = Some(tables);
+            }
+            Err(e) => {
+                error!("Frequency tables differ from the lookups ({e}); using the slower lookups");
+                freq = None;
+            }
+        }
     }
 
     // if in the 'perfect' world only use things within 0.001\% of the true
     let active_eps = if eps == 0.0 { 1e-6 } else { eps };
-    let get_observed_prob = |enc_tuple: &[i64]| -> f64 { observed_of_mbq(&mbq_of(enc_tuple, coords_ref)) };
 
-    // Both frequencies precomputed once (freq_tables.rs): a check is then two array reads instead of four
-    // allocations and two hash lookups (~2 s -> well under 0.1 s per LNS step on New Hampshire). Same f64
-    // values, so the same answers; a sample is compared with the lookups above before the tables are used.
-    let freq = {
-        let t0 = Instant::now();
-        let records = loaded_db.get_universe();
-        let expected_of_mbq = |mbq: &DomPair| -> f64 { attacker_dist_ref.cumulative_prob_lookup(mbq) };
-        let tables = freq_tables::FreqTables::build(&low_pair, &high_pair, largest_possible_val, &records, &*observed_of_mbq, &expected_of_mbq);
-        match tables.check_against(&records, &get_observed_prob, &get_expected_prob, 20_000) {
-            Ok(()) => {
-                info!("Frequency tables built in {:.1}s ({}); 20000 sampled checks match the lookups", t0.elapsed().as_secs_f64(), tables.describe());
-                Some(tables)
-            }
-            Err(e) => {
-                error!("Frequency tables differ from the lookups ({e}); using the slower lookups");
-                None
-            }
+    // In the sampled branch, once FreqTables is built and verified, drop the huge query-distribution
+    // hash maps (selector, attacker_dist, pair_index/observed) before t = 1 and solving. On 6D this
+    // reclaims ~215+ GB of dead RAM.
+    if !perfect && *t >= 2 && freq.is_some() {
+        drop(freq_fallback_maps.take());
+        drop(attacker_dist.take());
+        drop(selector.take());
+        info!("Freed query distribution hash maps after building FreqTables");
+    }
+
+    let get_observed_prob = |enc_tuple: &[i64]| -> f64 {
+        let mbq = mbq_of(enc_tuple, &coords);
+        match &freq_fallback_maps {
+            Some((idx, vals)) => idx.get(&mbq).map_or(0.0, |&i| vals[i]),
+            None => selector
+                .as_ref()
+                .expect("selector kept when freq tables absent")
+                .query_distribution
+                .cumulative_prob_lookup(&mbq),
         }
+    };
+    let get_expected_prob = |plaintexts: &[i64]| -> f64 {
+        let mbq = mbq_of(plaintexts, &coords);
+        let qd = &selector
+            .as_ref()
+            .expect("selector kept when freq tables absent")
+            .query_distribution;
+        attacker_dist.as_ref().unwrap_or(qd).cumulative_prob_lookup(&mbq)
     };
     let observed_prob = |enc_tuple: &[i64]| -> f64 {
         match &freq {
             Some(t) => t.observed(enc_tuple),
             None => get_observed_prob(enc_tuple),
+        }
+    };
+    let expected_prob = |vals: &[i64]| -> f64 {
+        match &freq {
+            Some(t) => t.expected(vals),
+            None => get_expected_prob(vals),
         }
     };
     let validate_candidate = |enc_tuple: &[i64], proposed_plaintexts: &[i64]| -> (bool, f64) {
@@ -489,7 +565,11 @@ pub fn lama_attack(
             enc_of_var[*idx as usize] = *enc;
         }
         let lns = PairLns::new(translator.proto_model_ref(), enc_of_var.clone(), largest_possible_val, &validate_candidate)
-            .with_observed(&observed_prob);
+            .with_observed(&observed_prob)
+            .with_expected(&expected_prob);
+        // PairLns copied the t = 1 domains; drop Translator's duplicate tables (reclaims ~30 GB on 6D).
+        translator.clear_tables();
+        info!("Freed Translator t = 1 tables after building PairLns");
         let cfg = LnsConfig {
             restarts: sampled_search.restarts,
             max_rows_per_pair: sampled_search.max_rows_per_pair,
@@ -557,12 +637,17 @@ pub fn lama_attack(
                 info!(
                     "PairBits would require ~{est_mb} MB; using DirectPairOracle (on-the-fly MBQ lookup, no bitset)"
                 );
+                let qd = &selector
+                    .as_ref()
+                    .expect("selector kept in perfect branch")
+                    .query_distribution;
+                let ad = attacker_dist.as_ref().unwrap_or(qd);
                 translator.process_t2_direct_lazy(
                     &low_pair,
                     &high_pair,
                     &coords,
-                    &query_dist_ref.mbq_to_cumulative_prob,
-                    &attacker_dist_ref.mbq_to_cumulative_prob,
+                    &qd.mbq_to_cumulative_prob,
+                    &ad.mbq_to_cumulative_prob,
                     active_eps,
                     &validate_candidate,
                 );

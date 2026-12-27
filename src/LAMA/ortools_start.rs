@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 /// Bytes of memory per 2-col table row, measured (model + presolve + search, 50x50 at 1-30%).
 const BYTES_PER_ROW: f64 = 150.0;
 /// Worst-case extra bytes per row PER WORKER copy in CP-SAT (used only to choose worker count >= 1).
-const BYTES_PER_ROW_PER_WORKER: f64 = 110.0;
+const BYTES_PER_ROW_PER_WORKER: f64 = 220.0;
 /// Bytes per 3-col cost table row in the optimisation model (Spitz 50x50 30%, 3.1e7 rows, 16 GB).
 const BYTES_PER_COST_ROW: f64 = 550.0;
 /// Each pair's / record's cost is rounded UP to about this many discrete levels so presolve stays small.
@@ -255,6 +255,183 @@ fn presolve_within_memory(
     (res, out_of_memory.into_inner())
 }
 
+/// Exact distribution symmetry group detected directly from `expected` over the grid.
+/// Used only when `expected` is strictly invariant (within `1e-12`) under axis reflections / adjacent
+/// equal-length axis swaps (e.g. `uniform` in any dimension; never triggers for `gaussian` or `beta`).
+struct ExactGridSymmetry {
+    low: Vec<i64>,
+    size: Vec<i64>,
+    /// True if reflecting axis `k` preserves `expected`.
+    reflect: Vec<bool>,
+    /// Random coset sign per reflected axis so chosen orientations remain unbiased under `uniform`.
+    sign: Vec<bool>,
+    /// True if swapping adjacent axes `(k, k + 1)` preserves `expected`.
+    swap_adj: Vec<bool>,
+    /// Total order of the detected symmetry subgroup.
+    group_order: usize,
+}
+
+impl ExactGridSymmetry {
+    fn detect(value_coords: &[Vec<i64>], exp: &(impl Fn(&[i64]) -> f64 + Sync + ?Sized)) -> Option<Self> {
+        use rand::{Rng, SeedableRng};
+        if value_coords.is_empty() {
+            return None;
+        }
+        let dims = value_coords[0].len();
+        if dims == 0 || value_coords.iter().any(|c| c.len() != dims) {
+            return None;
+        }
+        let mut low = value_coords[0].clone();
+        let mut high = value_coords[0].clone();
+        for c in value_coords.iter().skip(1) {
+            for d in 0..dims {
+                low[d] = low[d].min(c[d]);
+                high[d] = high[d].max(c[d]);
+            }
+        }
+        let size: Vec<i64> = (0..dims).map(|d| high[d] - low[d] + 1).collect();
+        let total = size.iter().try_fold(1usize, |acc, &s| {
+            if s <= 0 { None } else { acc.checked_mul(s as usize) }
+        })?;
+        if total != value_coords.len() {
+            return None;
+        }
+        let coord_to_val: FxHashMap<&[i64], i64> = value_coords
+            .iter()
+            .enumerate()
+            .map(|(v, c)| (c.as_slice(), v as i64))
+            .collect();
+        if coord_to_val.len() != total {
+            return None;
+        }
+
+        // Deterministic sample of cells and pairs for exact invariance checking.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED_517E);
+        let n_cells = total.min(512);
+        let sample_cells: Vec<i64> = if total <= 512 {
+            (0..total as i64).collect()
+        } else {
+            (0..n_cells).map(|_| rng.gen_range(0..total as i64)).collect()
+        };
+        let n_pairs = 512usize;
+        let sample_pairs: Vec<(i64, i64)> = (0..n_pairs)
+            .map(|_| (rng.gen_range(0..total as i64), rng.gen_range(0..total as i64)))
+            .collect();
+        let base_t1: Vec<f64> = sample_cells.iter().map(|&a| exp(&[a])).collect();
+        let base_t2: Vec<f64> = sample_pairs.iter().map(|&(a, b)| exp(&[a, b])).collect();
+        const TOL: f64 = 1e-12;
+
+        let map_val = |v: i64, f: &dyn Fn(&mut [i64])| -> Option<i64> {
+            let mut buf = value_coords[v as usize].clone();
+            for d in 0..dims {
+                buf[d] -= low[d];
+            }
+            f(&mut buf);
+            for d in 0..dims {
+                buf[d] += low[d];
+            }
+            coord_to_val.get(buf.as_slice()).copied()
+        };
+        let check_sym = |f: &dyn Fn(&mut [i64])| -> bool {
+            for (&a, &ba) in sample_cells.iter().zip(&base_t1) {
+                let Some(ga) = map_val(a, f) else { return false; };
+                if (exp(&[ga]) - ba).abs() > TOL {
+                    return false;
+                }
+            }
+            for (&(a, b), &bab) in sample_pairs.iter().zip(&base_t2) {
+                let (Some(ga), Some(gb)) = (map_val(a, f), map_val(b, f)) else { return false; };
+                if (exp(&[ga, gb]) - bab).abs() > TOL {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let reflect: Vec<bool> = (0..dims)
+            .map(|k| {
+                if size[k] <= 1 {
+                    return false;
+                }
+                check_sym(&|c| {
+                    c[k] = size[k] - 1 - c[k];
+                })
+            })
+            .collect();
+        let swap_adj: Vec<bool> = (0..dims.saturating_sub(1))
+            .map(|k| {
+                if size[k] != size[k + 1] || size[k] <= 1 {
+                    return false;
+                }
+                check_sym(&|c| {
+                    c.swap(k, k + 1);
+                })
+            })
+            .collect();
+
+        if !reflect.iter().any(|&b| b) && !swap_adj.iter().any(|&b| b) {
+            return None;
+        }
+        // Only enforce ordering on a swap-symmetric block when every axis in that block also has
+        // identical reflection flags (so reflections and permutations generate a direct product
+        // with a clean fundamental domain: sorted non-negative half-coordinates).
+        let mut clean_swap = vec![false; swap_adj.len()];
+        for k in 0..swap_adj.len() {
+            if swap_adj[k] && reflect[k] == reflect[k + 1] {
+                clean_swap[k] = true;
+            }
+        }
+        let mut trng = rand::thread_rng();
+        let sign: Vec<bool> = reflect.iter().map(|&r| r && trng.gen::<bool>()).collect();
+        let refl_order = reflect.iter().filter(|&&b| b).fold(1usize, |acc, _| acc.saturating_mul(2));
+        let mut block_order = 1usize;
+        let mut run = 1usize;
+        for &sw in &clean_swap {
+            if sw {
+                run += 1;
+            } else {
+                for f in 2..=run {
+                    block_order = block_order.saturating_mul(f);
+                }
+                run = 1;
+            }
+        }
+        for f in 2..=run {
+            block_order = block_order.saturating_mul(f);
+        }
+        Some(Self {
+            low,
+            size,
+            reflect,
+            sign,
+            swap_adj: clean_swap,
+            group_order: refl_order.saturating_mul(block_order),
+        })
+    }
+
+    #[inline]
+    fn in_fundamental(&self, coord: &[i64]) -> bool {
+        let dims = self.size.len();
+        let mut prev_r = 0i64;
+        for k in 0..dims {
+            let mut r = coord[k] - self.low[k];
+            if self.reflect[k] {
+                if self.sign[k] {
+                    r = self.size[k] - 1 - r;
+                }
+                if r > (self.size[k] - 1) / 2 {
+                    return false;
+                }
+            }
+            if k > 0 && self.swap_adj[k - 1] && prev_r > r {
+                return false;
+            }
+            prev_r = r;
+        }
+        true
+    }
+}
+
 /// Sorted two-pointer intersection guaranteeing domains can only shrink.
 fn intersect_sorted(cur: &[i64], tightened: &[i64]) -> Vec<i64> {
     let mut out = Vec::with_capacity(cur.len().min(tightened.len()));
@@ -298,6 +475,95 @@ fn worker_cap(threads: i32, est_rows: f64, bytes_per_row: f64, limit: Option<u64
 }
 
 impl PairLns<'_> {
+    /// Fast, zero-RAM, provably sound parallel 2-variable arc-consistency pre-filter over `edges`.
+    /// Uses `edge_cap(i, j)` for each edge and requires `a != b` for support (matching `build_2col_model`).
+    /// Preserves sorted ascending domain order. Returns `(feasible, passes_done, total_removed)`.
+    fn ac_prefilter(
+        &self,
+        cand: &mut [Vec<i64>],
+        edges: &[(usize, usize)],
+        edge_cap: &(impl Fn(usize, usize) -> f64 + Sync),
+        max_secs: f64,
+    ) -> (bool, usize, usize) {
+        if edges.is_empty() || self.n < 2 || max_secs <= 0.05 {
+            return (true, 0, 0);
+        }
+        let t0 = Instant::now();
+        let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); self.n];
+        for &(i, j) in edges {
+            let cap = edge_cap(i, j);
+            adj[i].push((j, cap));
+            adj[j].push((i, cap));
+        }
+        let mut changed = vec![true; self.n];
+        let mut total_removed = 0usize;
+        let mut passes = 0usize;
+        const MAX_AC_PASSES: usize = 32;
+        for pass in 0..MAX_AC_PASSES {
+            if t0.elapsed().as_secs_f64() >= max_secs {
+                break;
+            }
+            let before: usize = cand.iter().map(Vec::len).sum();
+            let cand_ref: &[Vec<i64>] = cand;
+            let adj_ref = &adj;
+            let changed_ref = &changed;
+            let updates: Vec<(usize, Vec<i64>)> = (0..self.n)
+                .into_par_iter()
+                .filter_map(|i| {
+                    if t0.elapsed().as_secs_f64() >= max_secs {
+                        return None;
+                    }
+                    let active_nbrs: Vec<(usize, f64)> = adj_ref[i]
+                        .iter()
+                        .copied()
+                        .filter(|&(j, _)| changed_ref[j])
+                        .collect();
+                    if active_nbrs.is_empty() {
+                        return None;
+                    }
+                    let mut cur = cand_ref[i].clone();
+                    let orig_len = cur.len();
+                    for (j, cap) in active_nbrs {
+                        let dom_j = &cand_ref[j];
+                        let (lo_v, hi_v) = (i.min(j), i.max(j));
+                        cur.retain(|&a| {
+                            if i < j {
+                                dom_j.iter().any(|&b| a != b && self.within(lo_v, hi_v, a, b, cap))
+                            } else {
+                                dom_j.iter().any(|&b| a != b && self.within(lo_v, hi_v, b, a, cap))
+                            }
+                        });
+                        if cur.is_empty() {
+                            break;
+                        }
+                    }
+                    (cur.len() < orig_len).then_some((i, cur))
+                })
+                .collect();
+            passes = pass + 1;
+            let mut next_changed = vec![false; self.n];
+            let mut any_empty = false;
+            let mut removed = 0usize;
+            for (i, new_dom) in updates {
+                removed += cand[i].len() - new_dom.len();
+                if new_dom.is_empty() {
+                    any_empty = true;
+                }
+                cand[i] = new_dom;
+                next_changed[i] = true;
+            }
+            total_removed += removed;
+            if any_empty {
+                return (false, passes, total_removed);
+            }
+            if removed == 0 || (pass >= 2 && (removed as f64) < 0.005 * (before as f64)) {
+                break;
+            }
+            changed = next_changed;
+        }
+        (true, passes, total_removed)
+    }
+
     /// Tightens `cand` in place by passing `edges` to OR-Tools' official presolver
     /// (`CpModelBuilder::presolve_domains`) in memory-bounded chunks until fixpoint, infeasibility,
     /// or time/memory limit. Zero custom AC-3: OR-Tools executes its own table + AllDifferent presolve
@@ -538,12 +804,10 @@ impl PairLns<'_> {
         if has_viol { Err(viol) } else { Ok(total) }
     }
 
-    /// Parallel check over ALL `n*(n-1)/2` pairs for both global `eps` validity and level-cap violations.
-    fn check_all_pairs_level(
-        &self,
-        sol: &[i64],
-        pair_cap: &(impl Fn(usize, usize) -> f64 + Sync),
-    ) -> (Option<i64>, Vec<((usize, usize), f64)>) {
+    /// Parallel check over ALL `n*(n-1)/2` pairs against global `eps` only.
+    /// Returns `(Some(exact_total_error), [])` when the entire database is globally `eps`-consistent,
+    /// otherwise `(None, violated_pairs_with_overshoot)`.
+    fn check_all_pairs_eps(&self, sol: &[i64]) -> (Option<i64>, Vec<((usize, usize), f64)>) {
         let t1_ok = (0..self.n).all(|v| self.t1_cost[v].contains_key(&sol[v]));
         let t1_sum: i64 = if t1_ok { (0..self.n).map(|v| self.t1_cost[v][&sol[v]]).sum() } else { 0 };
         let per_i: Vec<(bool, i64, Vec<((usize, usize), f64)>)> = (0..self.n)
@@ -551,29 +815,26 @@ impl PairLns<'_> {
             .map(|i| {
                 let mut ok_eps = true;
                 let mut err_sum = 0i64;
-                let mut lvl_viol = Vec::new();
+                let mut viol = Vec::new();
                 for j in (i + 1)..self.n {
                     let (ok, err) = (self.validate)(&[self.enc[i], self.enc[j]], &[sol[i], sol[j]]);
                     if !ok || sol[i] == sol[j] {
                         ok_eps = false;
+                        viol.push(((i, j), err));
                     } else {
                         err_sum += Self::cost_of(err);
                     }
-                    let cap = pair_cap(i, j);
-                    if !ok || sol[i] == sol[j] || err > cap {
-                        lvl_viol.push(((i, j), err - cap));
-                    }
                 }
-                (ok_eps, err_sum, lvl_viol)
+                (ok_eps, err_sum, viol)
             })
             .collect();
         let mut all_ok = t1_ok;
         let mut total = t1_sum;
         let mut viols = Vec::new();
-        for (ok_eps, err_sum, lvl_viol) in per_i {
+        for (ok_eps, err_sum, viol) in per_i {
             all_ok &= ok_eps;
             total += err_sum;
-            viols.extend(lvl_viol);
+            viols.extend(viol);
         }
         (all_ok.then_some(total), viols)
     }
@@ -657,6 +918,18 @@ impl PairLns<'_> {
             cfg.ortools_opt_margin
         );
 
+        let backbone_set: FxHashSet<(usize, usize)> = backbone.iter().copied().collect();
+        // Detect exact symmetries of `expected` (e.g. uniform grids in 2D..6D; never fires for gaussian/beta).
+        let exact_sym = self
+            .expected
+            .and_then(|exp| ExactGridSymmetry::detect(&cfg.value_coords, exp));
+        if let Some(ref sym) = exact_sym {
+            info!(
+                "OR-Tools solver: detected exact grid symmetry group (order {}), reflect={:?}, swap_adj={:?}",
+                sym.group_order, sym.reflect, sym.swap_adj
+            );
+        }
+
         let levels: &[f64] = if use_bernstein { &cfg.ortools_z_levels } else { &cfg.ortools_levels };
         let eps = cfg.eps;
         let m_queries = cfg.num_queries;
@@ -664,7 +937,8 @@ impl PairLns<'_> {
         let mut mem_abort = false;
 
         for (lvl_idx, &level) in levels.iter().enumerate() {
-            if pool.len() >= cfg.target_outputs || mem_abort {
+            // Stop at the first feasible level — do not climb to looser levels just to pad toward target_outputs.
+            if !pool.is_empty() || mem_abort {
                 break;
             }
             let left = total_budget - started.elapsed().as_secs_f64();
@@ -687,6 +961,15 @@ impl PairLns<'_> {
                     level * eps
                 }
             };
+            // Tight level cap on backbone edges; full global `eps` on lazily-added omitted edges so
+            // a single tail outlier on a non-backbone edge never makes a feasible level infeasible.
+            let edge_cap = |i: usize, j: usize| -> f64 {
+                if backbone_set.contains(&(i, j)) {
+                    pair_cap(i, j)
+                } else {
+                    eps
+                }
+            };
             let mut cand: Vec<Vec<i64>> = (0..n)
                 .map(|v| {
                     let c1 = if use_bernstein {
@@ -702,22 +985,69 @@ impl PairLns<'_> {
                 continue;
             }
 
+            // Exact symmetry breaking: restrict one anchor record to a random coset of the fundamental domain.
+            if let Some(ref sym) = exact_sym {
+                let best_anchor = (0..n)
+                    .filter_map(|v| {
+                        let kept: Vec<i64> = cand[v]
+                            .iter()
+                            .copied()
+                            .filter(|&val| sym.in_fundamental(&cfg.value_coords[val as usize]))
+                            .collect();
+                        (!kept.is_empty() && kept.len() < cand[v].len())
+                            .then_some((kept.len(), std::cmp::Reverse(cand[v].len()), v, kept))
+                    })
+                    .min_by_key(|&(klen, rorig, _, _)| (klen, rorig));
+                if let Some((_, _, v0, kept)) = best_anchor {
+                    let old_len = cand[v0].len();
+                    let new_len = kept.len();
+                    cand[v0] = kept;
+                    info!(
+                        "OR-Tools solver: {lvl_tag}: symmetry anchor v={v0} restricted {old_len}->{new_len} candidates"
+                    );
+                }
+            }
+
             let mut active: Vec<(usize, usize)> = backbone.clone();
             let mut active_set: FxHashSet<(usize, usize)> = active.iter().copied().collect();
             let level_budget = cfg.ortools_level_secs.min(left);
 
-            // ---- Chunked OR-Tools presolve (official presolve_domains; zero custom AC-3) ----
+            // ---- Zero-RAM parallel 2-var arc-consistency pre-filter ----
+            let ac_secs = (level_budget * 0.15).min(20.0).min((total_budget - started.elapsed().as_secs_f64()).max(0.0));
+            let ac_t0 = Instant::now();
+            let ac_before: usize = cand.iter().map(Vec::len).sum();
+            let (ac_ok, ac_passes, ac_removed) = self.ac_prefilter(&mut cand, &active, &edge_cap, ac_secs);
+            if !ac_ok {
+                let msg = format!(
+                    "{lvl_tag}: AC pre-filter proved infeasible (passes={ac_passes}, removed={ac_removed}, {:.1}s)",
+                    ac_t0.elapsed().as_secs_f64()
+                );
+                info!("OR-Tools solver: {msg}");
+                summary.ortools_log.push(msg);
+                continue;
+            }
+            if ac_removed > 0 {
+                let ac_after: usize = cand.iter().map(Vec::len).sum();
+                let msg = format!(
+                    "{lvl_tag}: AC pre-filter sum_cand {ac_before}->{ac_after} (passes={ac_passes}, {:.1}s)",
+                    ac_t0.elapsed().as_secs_f64()
+                );
+                info!("OR-Tools solver: {msg}");
+                summary.ortools_log.push(msg);
+            }
+
+            // ---- Chunked OR-Tools presolve (official presolve_domains; AllDifferent + Hall sets) ----
             let mut presolve_edges = active.clone();
             if use_bernstein && !pair_obs_mat.is_empty() {
                 presolve_edges.sort_unstable_by(|&(i1, j1), &(i2, j2)| {
                     pair_obs_mat[i2 * n + j2].total_cmp(&pair_obs_mat[i1 * n + j1])
                 });
             }
-            let presolve_secs = (level_budget * 0.25).min(60.0).min(left);
+            let presolve_secs = (level_budget * 0.20).min(30.0).min((total_budget - started.elapsed().as_secs_f64()).max(0.0));
             let pre_t0 = Instant::now();
             let pre_sum: usize = cand.iter().map(Vec::len).sum();
             let (pre_ok, pre_passes, pre_removed, pre_oom) =
-                self.chunked_ortools_presolve(&mut cand, &presolve_edges, &pair_cap, presolve_secs, limit, None);
+                self.chunked_ortools_presolve(&mut cand, &presolve_edges, &edge_cap, presolve_secs, limit, None);
             if !pre_ok {
                 let msg = format!(
                     "{lvl_tag}: OR-Tools chunked presolve proved infeasible (passes={pre_passes}, removed={pre_removed}, {:.1}s)",
@@ -740,7 +1070,7 @@ impl PairLns<'_> {
             let phase_a_budget = (level_budget * 0.45).max(15.0).min((total_budget - started.elapsed().as_secs_f64()).max(0.0));
             let phase_a_start = Instant::now();
 
-            // ---- Phase A: find a level-consistent seed via lazy pair refinement ----
+            // ---- Phase A: find a globally eps-consistent seed via lazy pair refinement ----
             let mut seed: Option<Vec<i64>> = None;
             let mut phase_a_rounds = 0usize;
             for round in 0..MAX_PHASE_A_ROUNDS {
@@ -751,7 +1081,7 @@ impl PairLns<'_> {
                     summary.ortools_log.push(format!("{lvl_tag}: PhaseA timeout (round {round})"));
                     break;
                 }
-                let (est_short, _) = self.estimate_active_rows(&cand, &active, &pair_cap);
+                let (est_short, _) = self.estimate_active_rows(&cand, &active, &edge_cap);
                 let Some(workers) = worker_cap(threads.min(MAX_PHASE_A_WORKERS), est_short, BYTES_PER_ROW, limit) else {
                     let msg = format!(
                         "{lvl_tag}: ~{est_short:.1e} table rows need ~{:.0} GB, too much for the memory limit",
@@ -759,13 +1089,11 @@ impl PairLns<'_> {
                     );
                     warn!("OR-Tools solver: {msg}");
                     summary.ortools_log.push(msg);
-                    if round == 0 {
-                        mem_abort = true;
-                    }
+                    // Skip only this level: z=inf uses forbidden tables (no < yes) which can be smaller.
                     break;
                 };
                 let t_build = Instant::now();
-                let Some((m, x, rows)) = self.build_2col_model(&cand, &active, &pair_cap) else {
+                let Some((m, x, rows)) = self.build_2col_model(&cand, &active, &edge_cap) else {
                     summary.ortools_log.push(format!("{lvl_tag}: PhaseA infeasible (empty edge table, r={phase_a_rounds})"));
                     break;
                 };
@@ -780,11 +1108,9 @@ impl PairLns<'_> {
                 let (r, oom) = solve_within_memory(&m, &params, on_solution, &stop, limit);
                 drop(m);
                 if let Some(sol) = found {
-                    let (global_err, mut viol_lvl) = self.check_all_pairs_level(&sol, &pair_cap);
+                    let (global_err, mut viol_eps) = self.check_all_pairs_eps(&sol);
                     if let Some(err) = global_err {
                         pool.entry(sol.clone()).or_insert(err);
-                    }
-                    if viol_lvl.is_empty() || (round + 1 == MAX_PHASE_A_ROUNDS && global_err.is_some()) {
                         let msg = format!(
                             "{lvl_tag}: PhaseA found (r={phase_a_rounds}, edges={}/{n_all_pairs}, rows={rows:.2e}, w={workers}, build={build_s:.1}s, total={:.1}s, pool={})",
                             active.len(),
@@ -796,9 +1122,9 @@ impl PairLns<'_> {
                         seed = Some(sol);
                         break;
                     }
-                    viol_lvl.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    viol_eps.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
                     let mut added = 0usize;
-                    for &((i, j), _) in &viol_lvl {
+                    for &((i, j), _) in &viol_eps {
                         if active_set.insert((i, j)) {
                             active.push((i, j));
                             added += 1;
@@ -808,9 +1134,6 @@ impl PairLns<'_> {
                         }
                     }
                     if added == 0 {
-                        if global_err.is_some() {
-                            seed = Some(sol);
-                        }
                         break;
                     }
                 } else {
@@ -857,7 +1180,7 @@ impl PairLns<'_> {
                 if rem < 1.0 {
                     break;
                 }
-                let (est_short, est_yes) = self.estimate_active_rows(&cand, &active, &pair_cap);
+                let (est_short, est_yes) = self.estimate_active_rows(&cand, &active, &edge_cap);
                 let try_opt = !force_feas_only
                     && cfg.ortools_opt_secs > 0.0
                     && limit.map_or(true, |l| est_yes * BYTES_PER_COST_ROW <= 0.7 * l as f64 - super::rss_bytes() as f64);
@@ -875,7 +1198,7 @@ impl PairLns<'_> {
                     let tables: Vec<Vec<[i64; 3]>> = active
                         .par_iter()
                         .map(|&(i, j)| {
-                            let cap = pair_cap(i, j);
+                            let cap = edge_cap(i, j);
                             cand[i]
                                 .iter()
                                 .flat_map(|&a| {
@@ -1070,7 +1393,7 @@ impl PairLns<'_> {
                         break;
                     };
                     let t_enum = Instant::now();
-                    let Some((mut m, x, rows)) = self.build_2col_model(&cand, &active, &pair_cap) else {
+                    let Some((mut m, x, rows)) = self.build_2col_model(&cand, &active, &edge_cap) else {
                         summary.ortools_log.push(format!("{lvl_tag}: PhaseB feasibility enum infeasible (empty edge table)"));
                         break;
                     };
@@ -1144,7 +1467,8 @@ impl PairLns<'_> {
                         continue;
                     }
                 }
-                if used_opt_enum && enum_complete && is_last_level && !ran_cost_capped_exhausted_on_last {
+                // Only fall back to uncapped feasibility enumeration on the final level if pool is still empty.
+                if pool.is_empty() && used_opt_enum && enum_complete && is_last_level && !ran_cost_capped_exhausted_on_last {
                     ran_cost_capped_exhausted_on_last = true;
                     force_feas_only = true;
                     continue;
@@ -1470,5 +1794,120 @@ mod tests {
         assert!(matches!(uncapped, Some(w) if (1..8).contains(&w)), "{uncapped:?}");
         let capped = worker_cap(32_i32.min(MAX_PHASE_A_WORKERS), 1e6, BYTES_PER_ROW, Some(256_000_000_000));
         assert!(matches!(capped, Some(w) if (1..8).contains(&w)), "{capped:?}");
+    }
+
+    #[test]
+    fn stops_at_first_feasible_level_without_padding_to_target() {
+        // Only assignment [0, 1, 2, 3] has error <= 0.3; wrong values have error 0.6 (valid at f=1.0).
+        // Even with target_outputs = 10, ortools_start must stop at f=0.3 and return ONLY that 1 DB.
+        let mut t1 = CpModel::new(None);
+        t1.num_vars = 4;
+        for v in 0..4 {
+            t1.table_constraints.push(TableConstraint {
+                vars: vec![v],
+                values: (0..6).map(|a| vec![a]).collect(),
+                costs: vec![0; 6],
+            });
+        }
+        let validator = |enc: &[i64], x: &[i64]| -> (bool, f64) {
+            let e = if enc == x { 0.22 } else { 0.6 };
+            (e <= 1.0, e)
+        };
+        let lns = PairLns::new(&t1, vec![0, 1, 2, 3], 5, &validator);
+        let cfg = LnsConfig {
+            ortools_start: true,
+            ortools_bernstein: false,
+            ortools_levels: vec![0.1, 0.3, 1.0],
+            target_outputs: 10,
+            eps: 1.0,
+            start_mem_gb: 64.0,
+            ..LnsConfig::default()
+        };
+        let mut summary = LnsSummary::default();
+        let out = lns.ortools_start(&cfg, &mut summary).expect("expected consistent DB");
+        assert_eq!(out.len(), 1, "must stop at first feasible level and not pad to target_outputs");
+        assert_eq!(out[0].assignment, vec![0, 1, 2, 3]);
+        assert_eq!(summary.ortools_level, Some(0.3));
+    }
+
+    #[test]
+    fn exact_symmetry_detection_and_ac_prefilter() {
+        // 4x4 uniform-like enclosing probability (depends only on centered box shape).
+        let side = 4i64;
+        let mut coords: Vec<Vec<i64>> = Vec::new();
+        for x in 0..side {
+            for y in 0..side {
+                coords.push(vec![x, y]);
+            }
+        }
+        let n_cells = coords.len();
+        let total_rects = (side * (side + 1) / 2).pow(2) as f64;
+        let uniform_exp = |vals: &[i64]| -> f64 {
+            let (mut lo0, mut hi0) = (coords[vals[0] as usize][0], coords[vals[0] as usize][0]);
+            let (mut lo1, mut hi1) = (coords[vals[0] as usize][1], coords[vals[0] as usize][1]);
+            for &v in &vals[1..] {
+                let c = &coords[v as usize];
+                lo0 = lo0.min(c[0]); hi0 = hi0.max(c[0]);
+                lo1 = lo1.min(c[1]); hi1 = hi1.max(c[1]);
+            }
+            let w0 = (lo0 + 1) * (side - hi0);
+            let w1 = (lo1 + 1) * (side - hi1);
+            (w0 * w1) as f64 / total_rects
+        };
+        let sym = ExactGridSymmetry::detect(&coords, &uniform_exp)
+            .expect("uniform 4x4 grid must detect exact D4 symmetry");
+        assert_eq!(sym.reflect, vec![true, true]);
+        assert_eq!(sym.swap_adj, vec![true]);
+        assert_eq!(sym.group_order, 8);
+
+        // Partially asymmetric distribution (breaks x-reflection and swap, keeps y-reflection).
+        let asym_x = |vals: &[i64]| -> f64 {
+            uniform_exp(vals) + 1e-3 * (coords[vals[0] as usize][0] as f64)
+        };
+        let sym_x = ExactGridSymmetry::detect(&coords, &asym_x)
+            .expect("y-axis remains symmetric");
+        assert_eq!(sym_x.reflect, vec![false, true]);
+        assert_eq!(sym_x.swap_adj, vec![false]);
+        assert_eq!(sym_x.group_order, 2);
+
+        // Fully asymmetric distribution must NOT trigger exact symmetry detection.
+        let asym_xy = |vals: &[i64]| -> f64 {
+            uniform_exp(vals)
+                + 1e-3 * (coords[vals[0] as usize][0] as f64)
+                + 2e-3 * (coords[vals[0] as usize][1] as f64)
+        };
+        assert!(ExactGridSymmetry::detect(&coords, &asym_xy).is_none());
+
+        // Soundness check: any point has a D4 image inside the fundamental domain.
+        let mut inside_count = 0usize;
+        for c in &coords {
+            if sym.in_fundamental(c) {
+                inside_count += 1;
+            }
+        }
+        assert!((1..=n_cells / 2).contains(&inside_count), "inside_count={inside_count}");
+
+        // Soundness check of ac_prefilter on a tiny 3-var instance.
+        let mut t1 = CpModel::new(None);
+        t1.num_vars = 3;
+        for v in 0..3 {
+            t1.table_constraints.push(TableConstraint {
+                vars: vec![v],
+                values: (0..4).map(|a| vec![a]).collect(),
+                costs: vec![0; 4],
+            });
+        }
+        let validator = |enc: &[i64], x: &[i64]| -> (bool, f64) {
+            // Only truth (0,1,2) satisfies pair constraints within 0.05.
+            let e = if enc == x { 0.01 } else { 0.2 };
+            (e <= 0.5, e)
+        };
+        let lns = PairLns::new(&t1, vec![0, 1, 2], 3, &validator);
+        let mut cand = vec![vec![0, 1, 2, 3]; 3];
+        let edges = vec![(0, 1), (1, 2), (0, 2)];
+        let (ok, _passes, removed) = lns.ac_prefilter(&mut cand, &edges, &|_, _| 0.05, 5.0);
+        assert!(ok);
+        assert_eq!(removed, 9);
+        assert_eq!(cand, vec![vec![0], vec![1], vec![2]]);
     }
 }

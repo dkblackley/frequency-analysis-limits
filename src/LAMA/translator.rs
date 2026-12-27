@@ -156,6 +156,13 @@ impl Translator {
         &self.proto_model
     }
 
+    /// Release t = 1 table storage once `PairLns` has copied the candidate domains (reclaims ~30 GB on 6D).
+    pub fn clear_tables(&mut self) {
+        self.proto_model.table_constraints = Vec::new();
+        self.t_assignment_archive.clear();
+        self.t_assignment_archive.shrink_to_fit();
+    }
+
     pub fn get_proto_model(self) -> CpModel {
         return self.proto_model;
     }

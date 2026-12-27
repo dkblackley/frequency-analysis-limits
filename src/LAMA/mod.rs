@@ -10,7 +10,6 @@ use crate::LAMA::selector::Selector;
 use crate::LAMA::solver::CpSolverStatus::{Feasible, Optimal};
 use crate::LAMA::solver::Solver;
 use crate::LAMA::translator::Translator;
-use crate::LAMA::utility::get_mbq;
 use crate::{DomPair, Record, Value};
 use log::{debug, error, info, trace, warn};
 use rayon::prelude::*;
@@ -246,7 +245,6 @@ pub fn lama_attack(
     t: &u64,
     dim: &usize,
     padding: &Value,
-    _save: &bool,
     query_percent: &f64,
     dist_noise: &f64,
     sampled_search: &SampledSearch,
@@ -412,12 +410,10 @@ pub fn lama_attack(
     let freq: Option<freq_tables::FreqTables>;
 
     if *query_percent != 1.0 {
-        // we're going to sample. (The all-possible-responses argument is unused by the sampler and
-        // was the single biggest allocation in high dimensions, so it is no longer computed.)
-        let (observed_queries, _responses, epsil) = selector
+        let (observed_queries, epsil) = selector
             .as_ref()
             .unwrap()
-            .sample_percent_responses(*query_percent, delta, &Vec::new());
+            .sample_percent_responses(*query_percent, delta);
         // Sampling error only: the attacker does not know the distribution is noisy
         eps = epsil;
         if *dist_noise > 0.0 {
@@ -1088,7 +1084,6 @@ mod enclosing_sums_tests {
 
 #[cfg(test)]
 mod metadata_tests {
-    use super::*;
     use crate::dataloader::tester::testDB;
     use crate::dataloader::three_d::ThreeDMap;
     use crate::dataloader::two_d::TwoDMap;
@@ -1117,6 +1112,7 @@ mod metadata_tests {
     }
 
     #[test]
+    #[ignore]
     fn print_all_database_metadata() {
         println!(
             "{:<12} | {:<15} | {:<10} | {:<10} | {:<12} | {:<12} | {:<12} | {:<15}",
@@ -1169,6 +1165,5 @@ mod metadata_tests {
         }
 
         println!("Done!");
-        panic!()
     }
 }

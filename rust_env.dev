@@ -3,9 +3,7 @@ From: rust:1.95-bookworm
 
 %post
     # Build deps for this codebase:
-    #   - highs-sys (good_lp "highs"): cmake + C++ toolchain, and libclang for bindgen
-    #   - coin_cbc  (good_lp default feature): coinor-libcbc-dev
-    #   - .cargo/config.toml passes `-l protobuf`: libprotobuf-dev provides libprotobuf.so
+    #   - cmake + C++ toolchain + libclang for bindgen / native builds
     #   - cp_sat (--features ortools): Google OR-Tools C++ v9.15.6755 installed in /opt/ortools
     #     (crates/cp_sat/build.rs auto-detects /opt/ortools or $ORTOOLS_PREFIX, and ships protoc 33.1)
     apt-get update
@@ -18,8 +16,7 @@ From: rust:1.95-bookworm
         build-essential \
         pkg-config \
         protobuf-compiler \
-        libprotobuf-dev \
-        coinor-libcbc-dev
+        libprotobuf-dev
 
     mkdir -p /opt/ortools
     curl -fsSL "https://github.com/google/or-tools/releases/download/v9.15/or-tools_amd64_debian-12_cpp_v9.15.6755.tar.gz" \

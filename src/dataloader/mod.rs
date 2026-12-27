@@ -1,15 +1,12 @@
-use crate::{DomPair, Record, Value};
+use crate::{Record, Value};
 
-mod error;
 pub mod two_d;
-// mod raw_data;
 pub mod tester;
 pub mod three_d;
 
 // Your shared trait
 pub trait Searchable: Sync {
     fn get_dims(&self) -> Value;
-    // fn get_id_map(&self) -> &HashMap<Self::Key, Self::Value>;
     fn get_name(&self) -> &str;
     fn do_search(&self, lower: &Record, upper: &Record) -> Vec<Value>;
 
@@ -18,7 +15,6 @@ pub trait Searchable: Sync {
     /// you can think of this as the 'largest dominating pair value'
     fn get_dom_pair(&self) -> (Record, Record);
 
-    fn decrypt_point(&self, enc_point: &Value) -> Record;
     fn decrypt_point_f64(&self, enc_point: &Value) -> Vec<f64>;
 
     /// Returns all individual encrypted records.
@@ -63,56 +59,6 @@ pub fn unflatten_nd(mut index: Value, upper: &[Value], lower: &[Value]) -> Recor
     }
 
     point
-}
-
-/// A crazy trick to 'flatte' a dompair to a unique value. Use sparingly. first does the regualr
-/// flatten adn then parses the flat pairs as 2d points and flattens gain.
-pub fn flatten_dompair(pair: &DomPair, grid_upper: &[Value], grid_lower: &[Value]) -> usize {
-    let (p_lower, p_upper) = pair;
-    let mut index: usize = 0;
-    let mut multiplier: usize = 1;
-
-    // 1. Flatten the 'upper' bound half
-    for i in (0..p_upper.len()).rev() {
-        let point_scaled = (p_upper[i] - grid_lower[i]) as usize;
-        index += point_scaled * multiplier;
-        let dimension_size = (grid_upper[i] - grid_lower[i] + 1) as usize;
-        multiplier *= dimension_size;
-    }
-
-    // 2. Continue the exact same math for the 'lower' bound half
-    for i in (0..p_lower.len()).rev() {
-        let point_scaled = (p_lower[i] - grid_lower[i]) as usize;
-        index += point_scaled * multiplier;
-        let dimension_size = (grid_upper[i] - grid_lower[i] + 1) as usize;
-        multiplier *= dimension_size;
-    }
-
-    index
-}
-
-fn get_bounding_box<T, const D: usize>(
-    points: impl Iterator<Item = [T; D]>,
-) -> Option<([T; D], [T; D])>
-where
-    T: PartialOrd + Copy,
-{
-    let mut iter = points;
-    // Initialize lower and upper bounds with the first point.
-    // If the iterator is empty, it returns None.
-    let first = iter.next()?;
-
-    Some(iter.fold((first, first), |(mut lower, mut upper), point| {
-        for i in 0..D {
-            if point[i] < lower[i] {
-                lower[i] = point[i];
-            }
-            if point[i] > upper[i] {
-                upper[i] = point[i];
-            }
-        }
-        (lower, upper)
-    }))
 }
 
 #[cfg(test)]

@@ -75,7 +75,8 @@ def main():
         if not (os.path.exists(r) and os.path.exists(c)):
             skipped.append(f"run{k} missing")
             continue
-        res = json.load(open(r))
+        with open(r) as fh:
+            res = json.load(fh)
         if not (res.get("lns") or {}).get("output_is_consistent"):
             skipped.append(f"run{k} inconsistent")
             continue
@@ -86,9 +87,10 @@ def main():
 
     labels = [lab for lab, _, _, _ in sources]
     if os.path.exists(out_res) and not a.force:
-        old = json.load(open(out_res))
+        with open(out_res) as fh:
+            old = json.load(fh)
         newest = max(os.path.getmtime(r) for _, _, r, _ in sources)
-        if sorted(old.get("merged_from", {})) == labels and os.path.getmtime(out_res) >= newest:
+        if sorted(old.get("merged_from", {}), key=lambda s: int(s.removeprefix("run"))) == labels and os.path.getmtime(out_res) >= newest:
             print(f"{stem}: merge is up to date")
             return 0
 
@@ -96,7 +98,10 @@ def main():
                         "time_taken": res.get("time_taken"),
                         "pipeline_attempt": res["lns"].get("pipeline_attempt"), "used": 0}
                   for lab, res, _, _ in sources}
-    streams = [(lab, json.load(open(c))) for lab, _, _, c in sources]
+    streams = []
+    for lab, _, _, c in sources:
+        with open(c) as fh:
+            streams.append((lab, json.load(fh)))
     merged, seen, i = [], set(), 0
     while len(merged) < a.outputs and any(i < len(dbs) for _, dbs in streams):
         for lab, dbs in streams:

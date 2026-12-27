@@ -10,8 +10,8 @@ from matplotlib.textpath import TextToPath
 from matplotlib.font_manager import FontProperties
 from tqdm import tqdm
 
-from data_loader import (calculate_mse, fit_placement_mses, grid_extended_placement_mses, baseline_path, grid_dim, grid_sides,
-                         dataset_grid, DATASET_GRID, ROT_STEP, EXT_ROT_STEP, EXT_EXTRA_ROT_STEP, EXT_SCALES)
+from data_loader import (calculate_mse, grid_extended_placement_mses, baseline_path, grid_dim, grid_sides,
+                         dataset_grid, DATASET_GRID, EXT_ROT_STEP, EXT_EXTRA_ROT_STEP, EXT_SCALES)
 from globals_vars import (
     FONT_SIZE_BIG_TITLE,
     FONT_SIZE_BIG_LABEL,
@@ -36,14 +36,13 @@ FONT_SIZE_TICK = FONT_SIZE_TICK - 1
 HIST_DIR = "../figures/histogram_mse_sol_num"
 RECON_MSE_CACHE_DIR = os.path.join(HIST_DIR, "recon_mse_cache")
 # Written into each histogram JSON as "_meta"; a cached JSON whose _meta differs is rebuilt.
-# Baselines = every distinct placement of the space: "grid_extended" since 2026-12-18, like data_loader.BASELINE_SPACE
-# (before: "fit", data_loader.ROT_STEP = 3, was 10, then 1 on 2026-12-16).
-HIST_SPACES = {
-    "grid_extended": {"space": "grid_extended_right_up_full_distinct", "rot_step": EXT_ROT_STEP,
-                      "extra_rot_step": EXT_EXTRA_ROT_STEP, "scales": list(EXT_SCALES)},
-    "fit": {"space": "fit_full_distinct", "rot_step": ROT_STEP},
+# Baselines = every distinct placement of the grid_extended space (like data_loader.BASELINE_SPACE).
+HIST_SPACE = {
+    "space": "grid_extended_right_up_full_distinct",
+    "rot_step": EXT_ROT_STEP,
+    "extra_rot_step": EXT_EXTRA_ROT_STEP,
+    "scales": list(EXT_SCALES),
 }
-HIST_SPACE = HIST_SPACES["grid_extended"]
 # Gap (inches) between the rotated dataset name and the left edge of the '# of Solutions' y label.
 HIST_NAME_GAP = 0.02
 
@@ -169,7 +168,7 @@ def _lama_recon_path(base_dir, grid, db, dist, query_pct):
 def _histogram_method_mses(args):
     """Worker: (db, dist, method, MSEs ndarray or None if its input is missing, message). LAMa: every output
     database as saved. Even Less / Remin / Remin+: every distinct placement of the embedding in HIST_SPACE
-    (data_loader.grid_extended_placement_mses / fit_placement_mses). With pad > 0, baseline true coords are shifted by +pad into an
+    (data_loader.grid_extended_placement_mses). With pad > 0, baseline true coords are shifted by +pad into an
     (n + 2*pad) x (n + 2*pad) grid (LAMa MSE is translation-invariant)."""
     base_dir, grid, db, dist, method, query_pct, pad = args
     pad = int(pad)
@@ -192,22 +191,15 @@ def _histogram_method_mses(args):
     true = [[c + pad for c in p["true"]] for p in data] if pad else [p["true"] for p in data]
     emb = [p["reconstructed"] for p in data]
     sides = tuple(s + 2 * pad for s in grid_sides(grid))
-    rot_step, scales = HIST_SPACE["rot_step"], HIST_SPACE.get("scales")
-    extra_rot_step = HIST_SPACE.get("extra_rot_step", EXT_EXTRA_ROT_STEP)
-    if scales:
-        mses = grid_extended_placement_mses(emb, true, sides, rot_step=rot_step, scales=scales,
-                                            extra_rot_step=extra_rot_step, as_array=True)
-    else:
-        mses = np.asarray(fit_placement_mses(emb, true, sides[0], rot_step=rot_step), dtype=np.float64)
+    rot_step, scales = HIST_SPACE["rot_step"], HIST_SPACE["scales"]
+    extra_rot_step = HIST_SPACE["extra_rot_step"]
+    mses = grid_extended_placement_mses(emb, true, sides, rot_step=rot_step, scales=scales,
+                                        extra_rot_step=extra_rot_step, as_array=True)
     np.round(mses, 4, out=mses)  # 4 dp: JSON size
-    # fit: pushed from any of the 4 grid corners; grid_extended: right / up from the lower-left corner only
-    if scales:
-        d = len(sides)
-        n_extra = max(0, d * (d - 1) // 2 - (1 if d >= 2 else 0))
-        n_rot = (-(-360 // rot_step) if d >= 2 else 1) * ((-(-360 // extra_rot_step)) ** n_extra)
-        total = 2 * n_rot * len(scales) * int(np.prod(sides))
-    else:
-        total = 2 * -(-360 // rot_step) * sides[0] * sides[0] * 4
+    d = len(sides)
+    n_extra = max(0, d * (d - 1) // 2 - (1 if d >= 2 else 0))
+    n_rot = (-(-360 // rot_step) if d >= 2 else 1) * ((-(-360 // extra_rot_step)) ** n_extra)
+    total = 2 * n_rot * len(scales) * int(np.prod(sides))
     return db, dist, method, mses, f"{len(mses)} distinct placements of {total}"
 
 
@@ -349,16 +341,6 @@ def _panel_ticks(max_val, n_bars=3, unit=100.0):
     puts max_val on the axis (1948 -> 0/700/1.4K/2.1K; 0, LAMa with only exact DBs -> 0/100/200/300)."""
     step = max(np.ceil(max_val / n_bars / unit - 1e-9), 1.0) * unit
     return np.arange(n_bars + 1) * step
-
-
-def _max_rounded_ticks(max_val, n_ticks=4, unit=100.0):
-    """n_ticks x ticks (= bin edges) from 0 to max_val rounded up to `unit`; the inner ticks split that
-    range equally, each rounded up to `unit` (1948 -> 0/700/1.4K/2K, 2241 -> 0/800/1.6K/2.3K).
-    max_val 0 (LAMa at 100% gaussian/beta: every DB exact) -> 0..3 units."""
-    n_int = max(1, int(n_ticks) - 1)
-    hi = max(np.ceil(max_val / unit - 1e-9) * unit, n_int * unit)
-    inner = [np.ceil(hi * i / n_int / unit - 1e-9) * unit for i in range(1, n_int)]
-    return np.array([0.0] + inner + [hi])
 
 
 def _nice_axis_scale(max_val, n_ticks):

@@ -27,7 +27,6 @@ from globals_vars import (
 # ==========================================
 # LAYOUT (all in inches)
 # ==========================================
-PANEL_WIDTH = 0.85              # width of each individual histogram (used only when FIG_WIDTH is None)
 PANEL_HEIGHT = FALZON_PANEL_HEIGHT  # height of each individual histogram
 PAIR_GAP = 0.08                 # gap between the LAMa and Falzon panels of one distribution
 DIST_GAP = 0.16                 # gap between distributions (e.g. Gaussian Falzon -> Beta LAMa)
@@ -126,14 +125,10 @@ def plot_falzon_histograms(paths, grid, dataset, output_dir, colors, labels, sho
     n_methods = len(plot_methods)
     gaps = n_dists * (n_methods - 1) * PAIR_GAP + (n_dists - 1) * DIST_GAP
 
-    if FIG_WIDTH is None:
-        panel_width = PANEL_WIDTH
-        fig_width = m['left'] + n_dists * n_methods * panel_width + gaps + m['right']
-    else:
-        fig_width = FIG_WIDTH
-        panel_width = (fig_width - m['left'] - m['right'] - gaps) / (n_dists * n_methods)
-        if panel_width <= 0:
-            raise ValueError(f"FIG_WIDTH = {FIG_WIDTH} is too small for the margins and gaps")
+    fig_width = FIG_WIDTH
+    panel_width = (fig_width - m['left'] - m['right'] - gaps) / (n_dists * n_methods)
+    if panel_width <= 0:
+        raise ValueError(f"FIG_WIDTH = {FIG_WIDTH} is too small for the margins and gaps")
 
     fig_height = m['bottom'] + PANEL_HEIGHT + m['top']
     panels_top = (m['bottom'] + PANEL_HEIGHT) / fig_height

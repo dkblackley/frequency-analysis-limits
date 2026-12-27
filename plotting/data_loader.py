@@ -6,7 +6,7 @@ import random
 import zlib
 import hashlib
 import numpy as np
-from scipy.spatial import ConvexHull, distance_matrix
+from scipy.spatial import ConvexHull
 from scipy.spatial.distance import pdist, cdist
 from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -57,7 +57,6 @@ def _space_meta(num_samples):
         "ext_rot_step": EXT_ROT_STEP,
         "ext_extra_rot_step": EXT_EXTRA_ROT_STEP,
         "ext_scales": list(EXT_SCALES),
-        "rot_step": ROT_STEP,
     }
 
 
@@ -95,15 +94,11 @@ def _config_source_sigs(base_dir, grid, limits_grid, db, distributions, methods,
     return sigs
 
 # Size of a baseline's (Even Less / Remin) reconstruction space: placements drawn per config. One knob for
-# data_loader, main.py, working_rebuttal.py and paper_eval_summary.py. Override: BASELINE_SAMPLES env var.
+# data_loader, main.py and paper_eval_summary.py. Override: BASELINE_SAMPLES env var.
 BASELINE_SAMPLES = int(os.environ.get("BASELINE_SAMPLES", "1000"))
 # Same, for the convex-hull line plot only (load_convex_mse_data -> plot_convex_mse.py): 10x more since 2026-12-18.
 # LAMa is not affected: it always uses the databases its run wrote (<= 1000). Override: CONVEX_SAMPLES env var.
 CONVEX_SAMPLES = int(os.environ.get("CONVEX_SAMPLES", "1000"))
-# Rotation step (degrees) of every baseline placement space (grid_placement_space, fit_placement_space,
-# fit_placement_mses, the histograms): angles 0, ROT_STEP, 2 ROT_STEP, ... < 360. 3 since 2026-12-16
-# (grid space was 1, fit space 10).
-ROT_STEP = 3
 
 def procrustes_align(true_pts, recon_pts):
     true_pts = np.array(true_pts)
@@ -199,7 +194,8 @@ def load_grid_mse_data(base_dir, datasets, methods, distributions, grid_sizes):
                             path = f"{base_dir}/{grid_str}/{db}/reminp/{db}_prob100.0_{dist}_{grid_str}_classic.json"
                             mse = load_standard_method(path)
                         elif meth == "limits":
-                            path = f"{base_dir}/{grid_str}/{db}/limits/{db}_{dist}_e0_d0.9_reconstruction.json"
+                            p1_path = f"{base_dir}/{grid_str}/{db}/limits/{db}_{dist}_p1_reconstruction.json"
+                            path = p1_path if os.path.exists(p1_path) else f"{base_dir}/{grid_str}/{db}/limits/{db}_{dist}_e0_d0.9_reconstruction.json"
                             mse = load_limits_method(path)
                         else:
                             continue
@@ -219,56 +215,6 @@ def load_grid_mse_data(base_dir, datasets, methods, distributions, grid_sizes):
 # =========================================================
 # CONVEX HULL METRICS LOGIC
 # =========================================================
-
-def grid_placement_space(embedding, n, num_samples=BASELINE_SAMPLES, seed=0, keep_aspect=False,
-                         rot_step=None):
-    """
-    space="grid" in baseline_space; the default from 2026-12-15 to 2026-12-18 (fit_placement_space, space="fit",
-    from 2026-12-09 to 2026-12-15; now grid_extended_placement_space).
-    A baseline's (Even Less / Remin) reconstruction space on an n x n grid, without using any plaintext:
-    num_samples databases drawn uniformly from every placement of its embedding that lies on the grid.
-
-    A placement = (box size w x h, reflection r, rotation theta, shift):
-      1. the embedding's bounding box is scaled to a w x h box of grid cells, w, h in 1..n (keep_aspect=True:
-         h follows w by the embedding's aspect ratio); w = h = 1 puts every record in one cell,
-         w = h = n fills the grid;
-      2. optionally reflected (x -> -x), then rotated by theta in {0, rot_step, 2 rot_step, ...} < 360 degrees about the box
-         centre (rot_step None -> ROT_STEP = 3; was 1 until 2026-12-16). Reflection + the rotations also give the horizontal, vertical and both diagonal flips
-         (e.g. vertical flip = reflection + 180 degrees), so all flips are covered;
-      3. shifted by whole cells, then every coordinate rounded to its grid cell.
-    A placement with any record outside [1, n]^2 is not used. Draw: (w, h, r, theta) uniformly, accepted with
-    probability (#in-grid shifts) / n^2 (rejection sampling: redrawn otherwise), then a uniform in-grid
-    shift, i.e. uniform over all (w, h, r, theta, shift) that stay on the grid.
-    Returns a list of (len(embedding), 2) float arrays with integer values in 1..n.
-    """
-    rot_step = ROT_STEP if rot_step is None else rot_step
-    e = np.asarray(embedding, dtype=float)
-    lo, hi = e.min(axis=0), e.max(axis=0)
-    span = np.where(hi - lo > 0, hi - lo, 1.0)
-    unit = (e - lo) / span - 0.5  # bounding box -> [-0.5, 0.5]^2, centred
-    aspect = span[1] / span[0]
-    rng = np.random.default_rng(seed)
-    clouds = []
-    while len(clouds) < num_samples:
-        w = int(rng.integers(1, n + 1))
-        h = max(1, min(n, int(round(1 + (w - 1) * aspect)))) if keep_aspect else int(rng.integers(1, n + 1))
-        refl = rng.integers(0, 2)
-        rad = np.radians(rot_step * rng.integers(0, -(-360 // rot_step)))
-        x, y = unit[:, 0] * (w - 1), unit[:, 1] * (h - 1)
-        if refl:
-            x = -x
-        c, s = np.cos(rad), np.sin(rad)
-        px, py = x * c - y * s, x * s + y * c
-        px, py = px - px.min(), py - py.min()  # rotated shape's lower-left corner at 0
-        # in-grid shifts ox, oy (whole cells): 1 + o + extent <= n after rounding
-        nx = n - int(np.round(px).max())
-        ny = n - int(np.round(py).max())
-        if nx <= 0 or ny <= 0 or rng.random() >= nx * ny / (n * n):
-            continue  # does not fit / rejected so the draw stays uniform over all placements
-        ox, oy = rng.integers(0, nx), rng.integers(0, ny)
-        clouds.append(np.column_stack((1 + ox + np.round(px), 1 + oy + np.round(py))))
-    return clouds
-
 
 def grid_sides(grid):
     """Side lengths of an nD grid name: '50x50' -> (50, 50), '50x50_pad10' -> (70, 70),
@@ -460,147 +406,6 @@ def grid_extended_placement_mses(embedding, true_pts, n, rot_step=EXT_ROT_STEP, 
     return (out, keys) if return_keys else out
 
 
-def fit_placement_space(embedding, n, num_samples=BASELINE_SAMPLES, seed=0, rot_step=ROT_STEP):
-    """
-    Reconstruction space of a baseline (Even Less / Remin; the default 2026-12-09 .. 2026-12-15) on an n x n grid, without using any
-    plaintext: num_samples placements of its RAW embedding (no Procrustes), each drawn as
-      1. horizontal flip (x -> -x) with probability 1/2. No separate vertical flip: horizontal flip + a
-         180-degree rotation IS a vertical flip ((x, y) -> (-x, y) -> (x, -y)), so 2. already gives it
-         (checked 2026-12-10: adding one changed nothing beyond seed noise, 10 seeds);
-      2. rotation by theta in {0, 3, ..., 357} degrees (rot_step = ROT_STEP = 3), uniformly (with 1., every
-         orientation is covered: + 180 = vertical flip, + 90 / 270 = the diagonal flips);
-      3. shift: the shape is pushed (ox, oy) cells away from a grid corner, ox, oy uniform in 0..n-1, the
-         corner uniform among the four (a push to the right anchors at the left edge, a push to the left at
-         the right edge, likewise up / down);
-      4. scale: the LARGEST that still fits in the grid after that shift (the embedding's aspect ratio kept),
-         then every coordinate rounded down to its grid cell (towards the anchor corner).
-    The scale is not drawn on its own: it is selected naturally as part of the other transformations. No shift
-    leaves room for the whole grid; a push of 49 across and 49 up leaves room for a single cell, so that
-    placement is a 1 x 1 box. Every scale from 1 x 1 to n x n still occurs, at the rate the shifts (and
-    rotations) leave room for it. Example: pushed 10 right from the lower-left corner, no rotation -> the
-    embedding squeezed into the 40 x 40 box x in 11..50, y in 1..40 (square embedding).
-    Why not an independent scale draw (grid_placement_space): that space is mostly shrunken copies (there are
-    many more small boxes/shifts than large ones). Under per-database MSE a copy scaled by s in a wrong
-    orientation scores about (1 + s^2) C (C = every record at the grid centre), so shrinking alone lowers it,
-    down to C for a collapse into one spot, while carrying no information about the database.
-    rot_step: rotation angles 0, rot_step, 2 rot_step, ... < 360 (default ROT_STEP = 3: 120 angles, was 10 until 2026-12-16; 1 degree gave
-    practically the same numbers, see the 30-degree test of 2026-12-10).
-    Returns a list of (len(embedding), 2) float arrays with integer values in 1..n.
-    """
-    e = np.asarray(embedding, dtype=float)
-    e = e - e.mean(axis=0)
-    rng = np.random.default_rng(seed)
-    clouds = []
-    for _ in range(num_samples):
-        x, y = e[:, 0], e[:, 1]
-        if rng.integers(0, 2):  # horizontal flip; with the 180-degree rotation below = a vertical flip
-            x = -x
-        rad = np.radians(rot_step * rng.integers(0, -(-360 // rot_step)))
-        c, s = np.cos(rad), np.sin(rad)
-        px, py = x * c - y * s, x * s + y * c
-        px, py = px - px.min(), py - py.min()  # rotated shape's lower-left corner at 0
-        ex, ey = max(px.max(), 1e-12), max(py.max(), 1e-12)
-        ox, oy = rng.integers(0, n), rng.integers(0, n)
-        # Shift, then scale to ALL the space the shift leaves (no separate scale draw). Every scale from 1 x 1
-        # to the full grid is still possible: the scale follows from the shift (push 0 -> full grid, push
-        # n-1 -> one cell). Do NOT add a second random scale on top (e.g. 100/75/50/25% of this, tried
-        # 2026-12-10): that would punish the scale twice and shrunken copies score better under per-DB MSE
-        # (smaller spread, see the docstring), which made Even Less / Remin ~5% better on mean MSE.
-        k = min((n - 1 - ox) / ex, (n - 1 - oy) / ey)  # largest scale that fits from the corner
-        cx, cy = 1 + ox + np.floor(px * k + 1e-9), 1 + oy + np.floor(py * k + 1e-9)  # from the lower-left
-        if rng.integers(0, 2):  # anchor at the right edge instead (mirror the placement left-right)
-            cx = n + 1 - cx
-        if rng.integers(0, 2):  # anchor at the top edge instead
-            cy = n + 1 - cy
-        clouds.append(np.column_stack((cx, cy)))
-    return clouds
-
-
-def fit_placement_mses(embedding, true_pts, n, rot_step=ROT_STEP, return_keys=False):
-    """
-    MSE (calculate_mse) to true_pts of EVERY DISTINCT placement in fit_placement_space's space, instead of a
-    random draw from it. The space is the full product of fit_placement_space's choices:
-    flip (2) x rotation (360 / rot_step) x push (ox, oy) in 0..n-1 (n^2) x anchor corner (4), i.e.
-    2 * 120 * 50 * 50 * 4 = 2,400,000 placements at 50x50 (rot_step 3). The arithmetic is the same as fit_placement_space's,
-    so every database it can draw is in here, exactly the same (checked by a test).
-    Distinct = the placed integer databases differ: many placements give the same database (the corner choice
-    also mirrors the shape, so it overlaps the flip; big pushes collapse every record into a few cells). Each
-    distinct database is counted ONCE (deduplicated by a 128-bit hash of its cells).
-    Returns a list of MSEs (one per distinct database) [, set of the hashes if return_keys].
-    """
-    e = np.asarray(embedding, dtype=float)
-    e = e - e.mean(axis=0)
-    t = np.asarray(true_pts, dtype=float)
-    tx, ty = t[:, 0], t[:, 1]
-    n_rec = len(e)
-    pushes = np.arange(n)
-    ox = np.repeat(pushes, n)[:, None]  # (n*n, 1): every (ox, oy) pair
-    oy = np.tile(pushes, n)[:, None]
-    dtype = np.uint8 if n < 255 else np.uint16
-    seen, out = set(), []
-    for flip in (0, 1):
-        x = -e[:, 0] if flip else e[:, 0]
-        y = e[:, 1]
-        for r in range(-(-360 // rot_step)):
-            rad = np.radians(rot_step * r)
-            c, s = np.cos(rad), np.sin(rad)
-            px, py = x * c - y * s, x * s + y * c
-            px, py = px - px.min(), py - py.min()
-            ex, ey = max(px.max(), 1e-12), max(py.max(), 1e-12)
-            k = np.minimum((n - 1 - ox) / ex, (n - 1 - oy) / ey)  # (n*n, 1) largest scale that fits
-            cx = 1 + ox + np.floor(px * k + 1e-9)  # (n*n, n_rec), anchored at the lower-left corner
-            cy = 1 + oy + np.floor(py * k + 1e-9)
-            ys = []
-            for my in (0, 1):  # anchor at the bottom / top edge
-                Y = n + 1 - cy if my else cy
-                ys.append((((Y - ty) ** 2).sum(axis=1), Y.astype(dtype)))
-            for mx in (0, 1):  # anchor at the left / right edge
-                X = n + 1 - cx if mx else cx
-                sx = ((X - tx) ** 2).sum(axis=1)
-                Xi = X.astype(dtype)
-                for sy, Yi in ys:
-                    mse = (sx + sy) / n_rec
-                    block = np.ascontiguousarray(np.concatenate((Xi, Yi), axis=1))
-                    raw, width = block.tobytes(), block.shape[1] * block.itemsize
-                    for i in range(block.shape[0]):
-                        h = hashlib.blake2b(raw[i * width:(i + 1) * width], digest_size=16).digest()
-                        if h not in seen:
-                            seen.add(h)
-                            out.append(float(mse[i]))
-    return (out, seen) if return_keys else out
-
-
-def placement_key(cloud, n):
-    """The hash fit_placement_mses uses for one placed (n_rec, 2) database."""
-    c = np.asarray(cloud)
-    row = np.concatenate((c[:, 0], c[:, 1])).astype(np.uint8 if n < 255 else np.uint16)
-    return hashlib.blake2b(row.tobytes(), digest_size=16).digest()
-
-
-def generate_sampled_reconstructions(data, num_samples=1000):
-    """LEGACY (the paper's Table II): sweeps the RAW embedding coordinates, which are NOT on the grid
-    (Remin ~ +-15, Even Less ~ +-1), so its centroid/diameter MSE is just the distance of the truth to the
-    origin. Use fit_placement_space instead. Kept only for working_rebuttal.py --original-sweep."""
-    point_clouds = []
-    true_pts = np.array([p['true'] for p in data])
-    recon_pts = np.array([p['reconstructed'] for p in data])
-
-    for _ in range(num_samples):
-        dx, dy = random.choice([-5.0, -2.0, 0.0, 2.0, 5.0]), random.choice([-5.0, -2.0, 0.0, 2.0, 5.0])
-        angle = random.choice([0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330])
-        sx, sy = random.choice([(1.0, 1.0), (0.9, 0.9), (1.1, 1.1)])
-
-        rad = np.radians(angle)
-        cos_t, sin_t = np.cos(rad), np.sin(rad)
-        scaled_x, scaled_y = recon_pts[:, 0] * sx, recon_pts[:, 1] * sy
-
-        rot_x = scaled_x * cos_t - scaled_y * sin_t
-        rot_y = scaled_x * sin_t + scaled_y * cos_t
-
-        point_clouds.append(np.column_stack((rot_x + dx, rot_y + dy)))
-    return point_clouds, true_pts
-
-
 def _circle_from(*pts):
     """Smallest circle with the 1, 2 or 3 given 2D points on its boundary: (centre, radius).
     Three collinear points: the circle on the two furthest apart."""
@@ -683,29 +488,22 @@ def min_enclosing_ball(points, seed=0):
     return c, r
 
 
-def compute_dataset_metrics(point_clouds, true_pts, ball=False, centroid="mass", score="mse"):
+def compute_dataset_metrics(point_clouds, true_pts, ball=False, score="mse"):
     """Per record: convex hull of its positions over all databases -> squared distance (/dims) of the truth to
-    the centroid and to the hull's diameter midpoint, averaged over records: (centroid MSE, diameter MSE).
-    centroid="mass" (default since 2026-12-15): the record's MEAN position over ALL databases, duplicates
-    included, so it sits where most of its reconstructions are (same as mass_centroid_mse).
-    centroid="vertices": the old Table II value, the plain mean of the hull VERTICES (not the area centroid:
-    every vertex counts once, however many databases put the record there or inside the hull).
+    the mass centroid (mean position over ALL databases, duplicates included) and to the hull's diameter
+    midpoint, averaged over records: (centroid MSE, diameter MSE).
     ball=True also returns the MSE of the smallest-enclosing-ball centre (min_enclosing_ball, computed on
     the hull vertices, which have the same enclosing ball as the whole cloud) as a third value.
     score="pairwise": the per-record points (centroids, diameter midpoints, ball centres) instead form three
-    point-estimate databases, each scored as a whole with pairwise_mse (distances between records vs the
-    truth's; records without a hull vertex left out of both)."""
+    point-estimate databases, each scored as a whole with pairwise_mse."""
     if score not in SCORES:
         raise ValueError(f"score must be one of {SCORES}, not {score!r}")
-    if centroid not in ("mass", "vertices"):
-        raise ValueError(f"centroid must be 'mass' or 'vertices', not {centroid!r}")
-    centroid_kind = centroid
     true_arr = np.asarray(true_pts, dtype=np.float64)
     clouds_arr = np.asarray(point_clouds, dtype=np.float64)
     per_rec = np.ascontiguousarray(np.swapaxes(clouds_arr, 0, 1))
     num_points = len(true_arr)
     dims = true_arr.shape[1]
-    mass_centroids = clouds_arr.mean(axis=0) if centroid_kind == "mass" else None
+    mass_centroids = clouds_arr.mean(axis=0)
     total_cent_mse, total_diam_mse, total_ball_mse, valid_count = 0.0, 0.0, 0.0, 0
     est = {"cent": [], "diam": [], "ball": [], "true": []}  # score="pairwise": point-estimate databases
 
@@ -721,7 +519,7 @@ def compute_dataset_metrics(point_clouds, true_pts, ball=False, centroid="mass",
             centre = p0
         else:
             unique_cloud = np.unique(cloud, axis=0)
-            if len(unique_cloud) <= 2:
+            if len(unique_cloud) <= dims:
                 vertices = unique_cloud
             else:
                 try:
@@ -733,8 +531,7 @@ def compute_dataset_metrics(point_clouds, true_pts, ball=False, centroid="mass",
             if len(vertices) == 0:
                 continue
 
-            # Centroid Check
-            centroid = mass_centroids[i] if centroid_kind == "mass" else vertices.mean(axis=0)
+            centroid = mass_centroids[i]
 
             # Diameter Midpoint Check (squared Euclidean avoids sqrt for argmax)
             if len(vertices) > 1:
@@ -767,15 +564,6 @@ def compute_dataset_metrics(point_clouds, true_pts, ball=False, centroid="mass",
     if ball:
         return total_cent_mse / valid_count, total_diam_mse / valid_count, total_ball_mse / valid_count
     return total_cent_mse / valid_count, total_diam_mse / valid_count
-
-
-def mass_centroid_mse(point_clouds, true_pts):
-    """Per record: mean position over ALL databases (centre of mass, every database weighted equally, unlike
-    the hull centroid which only uses the hull's vertices); squared distance to the truth divided by the
-    number of dimensions (same convention as compute_dataset_metrics), averaged over records."""
-    true_pts = np.asarray(true_pts, dtype=float)
-    mean_pos = np.mean(np.stack([np.asarray(c, dtype=float) for c in point_clouds]), axis=0)
-    return float(np.mean(np.sum((mean_pos - true_pts) ** 2, axis=1) / true_pts.shape[1]))
 
 
 # =========================================================
@@ -820,23 +608,13 @@ def baseline_path(base_dir, grid, db, dist, method, query_pct):
     return f"{base_dir}/{grid}/{db}/{method}/{db}_prob{float(query_pct)}_{dist}_{grid}_{tag}.json"
 
 
-# Default reconstruction space of the baselines: "grid_extended" since 2026-12-18 ("grid" from 2026-12-15, "fit"
-# from 2026-12-09).
+# Default reconstruction space of the baselines: "grid_extended" (scales 0.1-2.5 x grid, shifted right/up).
 BASELINE_SPACE = "grid_extended"
 
 
-def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=BASELINE_SAMPLES, keep_aspect=False,
-                   space=None):
-    """(true (n,2), reconstruction space of the baseline's embedding), or (None, None) if the file is missing.
-    space=None -> BASELINE_SPACE. space="grid_extended" (the default since 2026-12-18):
-    grid_extended_placement_space (scales 0.1-2.5 x the grid, shifted right / up only, kept if at least one record is on the grid).
-    space="grid" (= "uniform"): grid_placement_space
-    (uniform over every placement, scale drawn independently; keep_aspect applies to it only). space="fit":
-    fit_placement_space (every rotation/flip/shift; the scale is selected as part of the shift, the largest
-    that fits). No truth used. Seeded from the config name, so reruns are identical."""
-    space = BASELINE_SPACE if space is None else space
-    if space not in ("grid_extended", "grid", "uniform", "fit"):
-        raise ValueError(f"unknown baseline space {space!r}")
+def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=BASELINE_SAMPLES):
+    """(true (n,d), reconstruction space of the baseline's embedding via grid_extended_placement_space),
+    or (None, None) if the file is missing. No truth used. Seeded from the config name."""
     try:
         with open(baseline_path(base_dir, grid, db, dist, method, query_pct)) as f:
             data = json.load(f)
@@ -844,17 +622,10 @@ def baseline_space(base_dir, grid, db, dist, method, query_pct, num_samples=BASE
         return None, None
     if not data:
         return None, None
-    # crc32, not int.from_bytes(..., "little") % 2**32: that kept only the first 4 characters ("50x5"), so
-    # every config got the same seed (fixed 2026-12-10)
     seed = zlib.crc32(f"{grid} {db} {dist} {method} {query_pct}".encode())
     true = np.array([p["true"] for p in data], dtype=float)
     emb = [p["reconstructed"] for p in data]
-    if space == "grid_extended":
-        return true, grid_extended_placement_space(emb, grid_sides(grid), num_samples=num_samples, seed=seed)
-    n = grid_dim(grid)
-    if space == "fit":
-        return true, fit_placement_space(emb, n, num_samples=num_samples, seed=seed)
-    return true, grid_placement_space(emb, n, num_samples=num_samples, seed=seed, keep_aspect=keep_aspect)
+    return true, grid_extended_placement_space(emb, grid_sides(grid), num_samples=num_samples, seed=seed)
 
 
 def lama_space(base_dir, grid, db, dist, query_pct, as_array=False):
@@ -1284,45 +1055,6 @@ def _process_single_configuration(args):
 
     return results
 
-def load_limits_samples_mse(base_dir, datasets, distributions, target_query=10.0):
-    """
-    Loads only the LAMa/limits data and evaluates MSE across the LAST N samples.
-    Returns: nested_data[dataset][dist] = [(n_samples, centroid_mse, diameter_mse), ...]
-    """
-    nested_data = {db: {dist: [] for dist in distributions} for db in datasets}
-    data_dir = f"{base_dir}/15x15_average"
-    sample_steps = [250, 500, 750, 1000]
-
-    for db in datasets:
-        for dist in distributions:
-            limits_query = target_query / 100.0
-            path = f"{data_dir}/{db}/limits/{db}_{dist}_p{limits_query}_reconstruction.json"
-
-            try:
-                with open(path, 'r') as f:
-                    multi_run_data = json.load(f)
-
-                if not multi_run_data:
-                    continue
-
-                for n_samples in sample_steps:
-                    # Guard against datasets with fewer than 10,000 runs
-                    actual_n = min(n_samples, len(multi_run_data))
-
-                    # SLICE THE LAST `actual_n` RUNS
-                    subset_runs = multi_run_data[-actual_n:]
-
-                    true_pts = [p['true'] for p in subset_runs[0]]
-                    point_clouds = [np.array([p['reconstructed'] for p in run]) for run in subset_runs]
-
-                    c_mse, d_mse = compute_dataset_metrics(point_clouds, true_pts)
-                    nested_data[db][dist].append((n_samples, c_mse, d_mse))
-
-            except FileNotFoundError:
-                pass
-
-    return nested_data
-
 def load_running_time_lines_data(base_dir, datasets, methods, distributions, grid="50x50_pad10", limits_grid="50x50_pad10",
                                  query_percents=(1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0)):
     """Loads running time data per query percent. Even Less / Remin from <grid>/<db>/{even_less,remin},
@@ -1370,7 +1102,7 @@ def load_running_time_lines_data(base_dir, datasets, methods, distributions, gri
                     method_dir = f"{base_dir}/{limits_grid}/{db}/limits"
                     if os.path.exists(method_dir):
                         for fname in os.listdir(method_dir):
-                            if "results" in fname and dist in fname and (
+                            if "results" in fname and dist in fname and "_noise" not in fname and (
                                     query_str_frac in fname or query_str_frac_alt in fname):
                                 try:
                                     with open(os.path.join(method_dir, fname), 'r') as f:
@@ -1405,7 +1137,7 @@ def load_running_time_data(base_dir, datasets, methods, distributions, grid="50x
                 is_perfect = False
                 if meth in ["even_less", "remin"] and "prob100.0" in file_name:
                     is_perfect = True
-                elif meth == "limits" and ("e0_d0.9" in file_name or "prob1" in file_name):
+                elif meth == "limits" and ("e0_d0.9" in file_name or "prob1" in file_name or "_p1.json" in file_name):
                     is_perfect = True
 
                 if not is_perfect:

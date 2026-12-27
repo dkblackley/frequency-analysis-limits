@@ -1,113 +1,119 @@
 # Leakage Abuse via Matching (LAMa)
 
-This repository contains the source code for running frequency analysis limit experiments with LAMa. The project is
-written in
-Rust and requires manual environment setup before building and executing the binaries.
+This repository contains the source code for running range-query leakage-abuse experiments with **LAMa** ("Leakage Abuse via MAtching"). The core attack is implemented in Rust using the [Pumpkin](https://crates.io/crates/pumpkin-solver) CP solver (with an optional OR-Tools CP-SAT warm-start backend via `--features ortools`). Evaluation and figure-generation scripts live in `plotting/`.
 
-Specifically this artifact includes:
+## Building
 
-- The full source code for LAMa
-- The Cali, Manhattan, Paris, Shanghai and Amsterdam datasets scaled to 20x20
-- A singularity container file to allow for a consistent execution environment
-- An integration test that can be run on smaller machines
+### Default build (Pumpkin only — no OR-Tools required)
 
-Due to the complexity of LAMa it may not be possible to run LAMa unless certain hardware requirements are satisfied.
-This README will specify the full environment, build instructions, and the workflow for generating
-the results in our paper.
+```bash
+cargo build --release
+```
 
-### Hardware Requirements
+The compiled binary is written to `./target/release/frequency_analysis_limits`.
 
-LAMa was compiled and ran on an AMD Zen 2 CPU with 64 cores and 512GB of RAM. We increased the RAM size to 3TB for
-larger datasets.
-LAMa was compiled and ran on Debian 12 Linux. A singularity file rust_env.dev has been provided and can be run as
-follows:
+### Optional OR-Tools CP-SAT start (`--ortools-start`)
+
+If you have Google OR-Tools C++ >= 9.15 installed (and `protobuf` / `protoc`), you can enable the optional CP-SAT sparse-backbone warm start:
+
+```bash
+ORTOOLS_PREFIX=/path/to/ortools cargo build --release --features ortools
+LD_LIBRARY_PATH=/path/to/ortools/lib ./target/release/frequency_analysis_limits --ortools-start ...
+```
+
+A Singularity/Apptainer container recipe (`rust_env.dev`) is included with all build dependencies and OR-Tools v9.15.6755 pre-installed:
 
 ```bash
 sudo singularity build rust_env.sif rust_env.dev
 ```
 
-This container then contains all the libraries necessary to build and run LAMa on linux machines.
-
-### Prerequisites
-
-To build and run this project, you must have the following development tools and libraries installed on your system:
-
-- Python: A standard Python 3 installation. To specify a specific python environment, set the PYTHON_EXEC variable.
-
-- OR-Tools (v9.15): You must install version 9.15 of the ortools Python package (python -m pip install
-  ortools==9.15.6755). Depending on your OS and environment, you may also need the OR-Tools C++ binary release available
-  on your system path for Rust to link against during compilation.
-
-All libraries required to build are specified in the rust_env.dev container. Once compiled, Rust should statically link
-all libraries and produce a single binary at ./target/release/frequency_analysis_limits
-
-To run plotting code, results from [REMIN](https://github.com/ZIMUQIN-L/REMIN-attack) mush be dumped and transferred to
-a database folder with the format: "<root_dir>/<db_name>/<method_name>/" where root_name is the directory holding all
-the db files, db_name is cali/shopparis/etc. and method name is: limits, remin, reminp or even_less.
-
-### Determinism and replicability
-
-All results are designed to be exactly replicable and random engines were seeded were possible. LAMa is also defined to
-utilise as many cores as possible, with substantial focus on multithreading for solving hard combinatorial problems.
-Unfortunately, libraries like ORTOOLS (of which are usually fully deterministic) may rely on the order that constraints
-are added to begin searching for a solution. As a result and specifically in the case where query probabilities are
-provided, results may see some variance. In non probabilistic settings, ortools should consistently generate the
-solution.
-
-### Usage
-
-The primary executable is built to the ./target/release/ directory.
-Command Structure
-
-Execute the binary using the following params:
+## Usage
 
 ```bash
 ./target/release/frequency_analysis_limits \
---dir-path <path_to_database_directory> \
---name <dataset_name> \
---t <t_value> \
---dist <dist_type> \
---padding <padding_value> \
---query-percent <query_percentage_as_decimal> \
-[--dim <dimension_value>]
+  --dir-path <path_to_database_directory> \
+  --name <dataset_name> \
+  --t <t_value> \
+  --dist <dist_type> \
+  --query-percent <query_fraction> \
+  [--padding <padding_value>] \
+  [--dim <dimension_value>] \
+  [--dist-noise <tv_distance>] \
+  [--lazy-pairs] \
+  [--max-solutions <cap>] \
+  [--lns-restarts <n>] \
+  [--lns-outputs <n>] \
+  [--lns-hours <hours>] \
+  [--require-consistent] \
+  [--ortools-start]
 ```
 
-Parameters:
+Key flags:
 
-- <path_to_database_directory>: Relative or absolute path to the database directory.
+- `--dir-path`: Directory holding `<name>/<name>.json` (e.g. `databases/50x50`). Outputs are written to `<dir-path>/<name>/limits/`.
+- `--name`: Dataset name (`busstop`, `shopparis`, `cali`, `drink`, `highway`, `spitz`, `nh`, or `grid` for an in-memory synthetic nD grid).
+- `--t`: Tuple size (`2` is used for both `--lazy-pairs` perfect runs and sampled pair LNS runs).
+- `--dist`: Query distribution (`uniform`, `gaussian`, `beta`, `flat`).
+- `--query-percent`: Fraction of all range queries observed (`1.0` = exact/perfect setting; `< 1.0` = sampled setting with Corollary 2 VC bound).
+- `--padding`: Symmetric grid padding per axis (auto-creates `<base>_pad<P>/<name>/<name>.json` if missing).
+- `--dim`: Dimension for synthetic `--name grid` runs.
+- `--dist-noise`: Total-variation distance perturbing the true query distribution away from `--dist`.
+- `--lazy-pairs`: Perfect-setting low-RAM propagator path at `t = 2` (exact same solution set without materializing pair tables).
+- `--max-solutions`: Optional cap on enumerated databases in the perfect setting (`0` = unlimited).
+- `--require-consistent`: In the sampled setting, exit with code `3` and write nothing if no fully consistent database is found.
+- `--ortools-start`: Use the optional OR-Tools CP-SAT warm start (requires `--features ortools`).
 
-- <dataset_name>: Target dataset identifier (Name of folder in database dir).
+Run `./target/release/frequency_analysis_limits --help` for the full list of LNS, symmetry-pick, and OR-Tools tuning flags.
 
-- <t_value>: For how high a t-value should we run this.
+### Examples
 
-- <dist_type>: Distribution configuration (uniform, gaussian, beta, flat).
-
-- <padding_value>: Padding to add - Helps demonstrate how 'flat' works.
-
-- <query_percentage_as_decimal>: Float representing the percentage of queries to perform (e.g., 0.20 for 20%).
-
-- <dimension_value>: Optional integer required for multi-dim grid
-
-### Basic Example:
-
-Note: LAMa requires a substantial amount of RAM to work. In the non-approximate setting we would recommend 100 GB of RAM
-for a 20x20 across all datasets. We have included 5 databases in our code. If you want to run the approximate/flat
-setting, you would require roughly 3TB of RAM. For most distributions t=2 is enough. For uniform or flat, up to 2 times
-the number of dimensions may
-help.
-
-To run the cali dataset located in the databases/20x20 directory, using a Uniform distribution, a 20% query rate and a t
-val
-of 3:
+Perfect setting on `spitz` (`50x50`, `uniform`, low-RAM propagator):
 
 ```bash
-export PYTHON_EXEC="/home/.conda/envs/main/bin/python3"
-
-
 ./target/release/frequency_analysis_limits \
---dir-path "databases/20x20" \
---name "cali" \
---t "3" \
---dist "uniform" \
---query-percent "0.20"
+  --dir-path databases/50x50 \
+  --name spitz \
+  --t 2 \
+  --dist uniform \
+  --query-percent 1.0 \
+  --lazy-pairs
 ```
+
+Sampled setting on `spitz` (`50x50`, `gaussian`, 5% queries):
+
+```bash
+./target/release/frequency_analysis_limits \
+  --dir-path databases/50x50 \
+  --name spitz \
+  --t 2 \
+  --dist gaussian \
+  --query-percent 0.05 \
+  --lns-outputs 1000
+```
+
+## Tests
+
+```bash
+cargo test --release
+```
+
+## Plotting & Evaluation
+
+Python scripts in `plotting/` require `numpy`, `scipy`, `matplotlib`, and `tqdm`. Run them from inside `plotting/`:
+
+```bash
+cd plotting
+python3 main.py
+python3 paper_eval_summary.py
+python3 do_vc_plot.py
+python3 test_falzon.py
+```
+
+Baseline outputs (`even_less`, `remin`, `reminp`) are expected under `<root_dir>/<grid>/<db>/<method>/`. Intermediate caches are written to `figures/` and rendered PDFs to `plotting/plots/` (both gitignored).
+
+## Cluster Scripts
+
+- `run_me.sh`: Slurm sweep manager (builds snapshots via `build_bin.slurm`, dispatches `run_lama_one.slurm`, merges multi-run outputs via `merge_runs.py`).
+- `special_highdim.sh` / `run_lama_bigmem.slurm`: High-memory 5D/6D runs.
+- `delete_results.sh` / `remove_archives.sh` / `sync_all.sh`: Result management utilities.
+- `local_run_noise_sweep.sh`: Local TV-noise sweep helper.

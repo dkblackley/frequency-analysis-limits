@@ -8,7 +8,6 @@ RUN apt-get update && \
     build-essential \
     protobuf-compiler \
     libprotobuf-dev \
-    coinor-libcbc-dev \
     librsvg2-bin \
     wget && \
     apt-get clean && \

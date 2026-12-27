@@ -9,9 +9,6 @@ FONT_SIZE_LABEL = 8 * SCALE        # Per-axis labels (e.g. "MSE", "# of Solution
 FONT_SIZE_LEGEND = 9 * SCALE       # Legends
 FONT_SIZE_TICK = 7 * SCALE         # Axis tick labels
 
-# Backward-compatible alias
-FONT_SIZE = FONT_SIZE_LABEL
-
 PT_TO_IN = 1.0 / 72.0
 
 # ==========================================
@@ -54,9 +51,7 @@ VC_PANEL_GAP = 0.34                # do_vc_plot.py (VC bound vs empirical error)
 LEGEND_DATASET = "spitz"
 XLABEL_DATASET = ["busstop", "shopparis", "cali", "highway", "nh"]
 SUPERTITLE_DATASET = "spitz"
-# SUPERTITLE_DATASET = None
 SUBTITLE_DATASET = "spitz"
-# SUBTITLE_DATASET = None
 
 
 def should_show(target, dataset, override=None):

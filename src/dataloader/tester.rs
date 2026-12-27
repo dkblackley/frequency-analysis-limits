@@ -4,11 +4,9 @@ use ndarray::{ArrayD, Dimension, IxDyn, Slice};
 // Swap s! and Array2 for ArrayD, IxDyn, and Slice
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::HashMap;
 
 #[derive(Debug)]
 pub struct testDB {
-    id_map: HashMap<Value, Vec<Value>>,
     dimensions: Value, // Now dynamically tracks the 'dim' argument
     name: String,
     grid: ArrayD<Value>, // Upgraded to support N dimensions
@@ -16,23 +14,13 @@ pub struct testDB {
     upper_val: Record,
 }
 
-impl Default for testDB {
-    fn default() -> Self {
-        // Default to a 2-dimensional 50x50 grid at 50% density to preserve previous behavior
-        Self::new(2, 50, 50)
-    }
-}
-
 impl testDB {
     pub fn new(dim: usize, size_per_dim: usize, density_pct: u8) -> Self {
-        let id_map = HashMap::new();
-
         // Dynamically build the lower and upper bounds based on the dim count
         let lowest_val = vec![0; dim];
         let upper_val = vec![(size_per_dim - 1) as Coord; dim];
 
         Self {
-            id_map,
             dimensions: dim as Value,
             name: "testDB".to_string(),
             grid: Self::generate_encoded_grid(dim, size_per_dim, density_pct),
@@ -99,13 +87,6 @@ impl Searchable for testDB {
         (self.lowest_val.clone(), self.upper_val.clone())
     }
 
-    fn decrypt_point(&self, val: &Value) -> Record {
-        let grid_point = unflatten_nd(*val, &self.upper_val, &self.lowest_val);
-
-        // Dynamically map all axes back instead of hardcoding [0] and [1]
-        grid_point.into_iter().map(|x| x as Coord).collect()
-    }
-
     fn decrypt_point_f64(&self, val: &Value) -> Vec<f64> {
         let grid_point = unflatten_nd(*val, &self.upper_val, &self.lowest_val);
 
@@ -131,7 +112,6 @@ mod tests {
         let dim = 2;
         let size_per_dim = 100;
         let db = testDB {
-            id_map: HashMap::new(),
             dimensions: dim as Value,
             name: "testDB".to_string(),
             grid: testDB::generate_encoded_grid(dim, size_per_dim, 100),

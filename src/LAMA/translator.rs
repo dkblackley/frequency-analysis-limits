@@ -1,14 +1,11 @@
 use crate::LAMA::mini_solver::{CpModel, IntVar, TableConstraint};
 use indicatif::{ProgressBar, ProgressStyle};
-use itertools::Itertools;
-use log::{debug, error, info, trace, warn};
-use nalgebra::max;
+use log::{debug, error, info, warn};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::digest::typenum::Pow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
@@ -26,10 +23,9 @@ pub struct Translator {
     pub var_index_map: HashMap<IntVar, (i32, i64)>,
     proto_model: CpModel, // Replaced CpModelProto
     pub t_assignment_archive: HashMap<usize, HashMap<Vec<i64>, Vec<Vec<i64>>>>,
-    trunc_amount: Vec<i64>,
     pub metadata: TranslatorMeta,
     found_map: HashMap<i64, (bool, f64)>,
-    // Do we have perfect knowledge? if so we don't need to truncate/try to match anythign
+    // Do we have perfect knowledge? If so we keep last_solutions for pruning across rounds.
     perfect: bool,
     // Store the exact, full databases that we reconstructed in the previous round.
     pub last_solutions: Option<Vec<Vec<i64>>>,
@@ -37,10 +33,10 @@ pub struct Translator {
     // (lazy_pairs.rs; same solutions, far less memory). Off by default; --lazy-pairs turns it on.
     lazy_pairs: bool,
     // Largest tuple size this run goes to (--t). With --lazy-pairs and max_t == 2 the pair round is the
-    // last one, so its enumerated databases ARE the answer (see process_pairs_lazy / final_databases).
+    // last one, so its enumerated databases ARE the answer (see process_pairs_lazy / take_final_databases).
     max_t: usize,
     // True once the lazy pair round was the final round and kept its databases in last_solutions
-    // without rebuilding the tables; lama_attack then skips the final Solver (final_databases).
+    // without rebuilding the tables; lama_attack then skips the final Solver (take_final_databases).
     final_from_lazy: bool,
 }
 
@@ -49,19 +45,13 @@ impl Translator {
         info!("Starting");
         let mut rng = StdRng::seed_from_u64(42);
         encrypted_records.shuffle(&mut rng);
-        let mut limit: Option<usize> = None;
-        if !perfect {
-            limit = Some(1000);
-        }
 
-        let mut cp_model = CpModel::new(limit);
+        let mut cp_model = CpModel::new();
         let (var_index_map, enc_id_to_intvar) =
             Self::set_all_vars(&mut cp_model, largest_val, encrypted_records);
-        let trunc_amount = Self::get_trunc_amount(&largest_val, &max_t);
 
         let mut debug = HashMap::new();
-
-        for (k, v) in &var_index_map {
+        for v in var_index_map.values() {
             debug.insert(v.1, (false, 0.0));
         }
 
@@ -71,7 +61,6 @@ impl Translator {
             enc_id_to_intvar,
             var_index_map,
             t_assignment_archive: HashMap::new(),
-            trunc_amount,
             metadata: TranslatorMeta::default(),
             found_map: debug,
             perfect,
@@ -103,48 +92,10 @@ impl Translator {
         (sum * sum - sum_sq) / 2
     }
 
-    fn get_trunc_amount(largest_val: &i64, max_t: &usize) -> Vec<i64> {
-        let mut trunc_amount = Vec::new();
-
-        let mut amount = largest_val.clone();
-        trunc_amount.push(100);
-        for i in 2..(max_t + 1) {
-            // This may be too low for small databases
-            // let safety_cap = (largest_val.clone() * 25) * (i as i64);
-            let safety_cap = 85;
-            // amount = largest_val.pow(i as u32);
-            trunc_amount.push(safety_cap);
-        }
-        trunc_amount
-
-        //return vec![300, 4000, 8000];
-    }
-
-    /// Perfect setting with --lazy-pairs and --t 2: the databases the lazy pair round enumerated, as
-    /// record (true encrypted id) -> its value in every database, the same shape Solver::solve returns.
-    /// None if the final Solver still has to run (table path, or t > 2).
-    ///
-    /// Why skipping the final solve gives the same databases: the lazy round enumerates every
-    /// all-different assignment satisfying the t = 1 tables and every pair constraint. The final model
-    /// would be the t = 1 tables + all-different + per pair the PROJECTION of those solutions (a subset of
-    /// the pair's valid rows), so each of its solutions is already in the list and each listed database
-    /// satisfies it. Only the order can differ (test: perfect_lazy_pairs_match_tables). Rebuilding those
-    /// tables and posting them to Pumpkin in every partition is what ran out of memory at 128 GB.
-    pub fn final_databases(&self) -> Option<HashMap<i64, Vec<i64>>> {
-        if !self.final_from_lazy {
-            return None;
-        }
-        let sols = self.last_solutions.as_ref()?;
-        Some(
-            self.var_index_map
-                .values()
-                .map(|&(idx, enc)| (enc, sols.iter().map(|s| s[idx as usize]).collect()))
-                .collect(),
-        )
-    }
-
-    /// Same as `final_databases`, but consumes `last_solutions` immediately after transposing so
-    /// large solution sets (e.g. 441,840 `nh` DBs) do not stay resident twice in memory.
+    /// Perfect setting with --lazy-pairs and --t 2: consumes `last_solutions` and returns the
+    /// databases the lazy pair round enumerated, as record (true encrypted id) -> its value in
+    /// every database, the same shape `Solver::solve` returns. Returns `None` if the final `Solver`
+    /// still has to run (table path, or `t > 2`).
     pub fn take_final_databases(&mut self) -> Option<HashMap<i64, Vec<i64>>> {
         if !self.final_from_lazy {
             return None;
@@ -162,10 +113,6 @@ impl Translator {
         return self.var_index_map.clone();
     }
 
-    pub fn get_enc_id_to_intvar(&self) -> HashMap<i64, IntVar> {
-        return self.enc_id_to_intvar.clone();
-    }
-
     /// The model as it stands (after process_t1: one singleton table per record).
     pub fn proto_model_ref(&self) -> &CpModel {
         &self.proto_model
@@ -180,10 +127,6 @@ impl Translator {
 
     pub fn get_proto_model(self) -> CpModel {
         return self.proto_model;
-    }
-
-    pub fn set_proto_model(&mut self, new_model: CpModel) {
-        self.proto_model = new_model;
     }
 
     fn set_all_vars(
@@ -313,9 +256,6 @@ impl Translator {
                     .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
                     .collect();
 
-                valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-                // let costs: Vec<i64> = (0..valid_plaintexts.len() as i64).collect();
-
                 Self::add_allowed_assignments(
                     &mut self.proto_model,
                     &vec![var],
@@ -371,116 +311,6 @@ impl Translator {
         }
     }
 
-    /// Pure brute-force n-choose-t evaluation.
-    /// Does not use previous round caches. Tests every possible plaintext combination.
-    pub fn process_t_brute_force<V>(
-        t: usize,
-        largest_val: i64,
-        encrypted_records: &[i64],
-        mut cp_model: CpModel,
-        validate_candidate: V,
-        perfect: bool,
-    ) -> (CpModel, HashMap<IntVar, (i32, i64)>)
-    where
-        V: Fn(&[i64], &[i64]) -> (bool, f64) + Sync + Send,
-    {
-        let trunc_amount = Self::get_trunc_amount(&largest_val, &t);
-
-        info!("Processing t={} directly", t);
-
-        let (var_index_map, enc_id_to_intvar) =
-            Self::set_all_vars(&mut cp_model, largest_val, Vec::from(encrypted_records));
-
-        // 2. Generate ALL n choose t combinations of the encrypted records
-        let enc_combinations: Vec<Vec<i64>> = encrypted_records
-            .iter()
-            .copied()
-            .combinations_with_replacement(t)
-            .collect();
-
-        let pb = ProgressBar::new(enc_combinations.len() as u64);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ({eta})")
-                .unwrap()
-                .progress_chars("#>-"),
-        );
-
-        // 3. Brute-force evaluate all possible plaintexts for every tuple
-        // (Using par_iter because this search space is huge)
-        let t_table_constraints: Vec<(Vec<i64>, Vec<(Vec<i64>, f64)>)> = enc_combinations
-            .into_par_iter()
-            .filter_map(|enc_tuple| {
-                let mut valid_plaintexts = Vec::new();
-
-                // Create a cartesian product of 0..=upper for 't' dimensions
-                let domains: Vec<_> = (0..t).map(|_| 0..=largest_val).collect();
-
-                for pt_tuple in domains.into_iter().multi_cartesian_product() {
-                    let (valid, prob) = validate_candidate(&enc_tuple, &pt_tuple);
-                    if valid {
-                        valid_plaintexts.push((pt_tuple, prob));
-                    }
-                }
-
-                pb.inc(1);
-
-                // If the closure found valid matches, keep them
-                if valid_plaintexts.is_empty() {
-                    None
-                } else {
-                    Some((enc_tuple, valid_plaintexts))
-                }
-            })
-            .collect();
-
-        // 4. Append all surviving valid permutations into the model state
-        for (enc_t_tuple, mut valid_plaintexts) in t_table_constraints {
-            let main_vars: Vec<_> = enc_t_tuple
-                .iter()
-                .map(|rec| *enc_id_to_intvar.get(rec).unwrap())
-                .collect();
-
-            let trunk_percent = *trunc_amount.get(t).unwrap_or(&10) as f64;
-
-            // 2. Calculate the number of items that percentage represents based on the current length.
-            let keep_count =
-                ((valid_plaintexts.len() as f64) * (trunk_percent / 100.0)).round() as usize;
-
-            // 3. Sort and truncate using the calculated count.
-            if !perfect {
-                valid_plaintexts.par_sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-                valid_plaintexts.truncate(keep_count);
-            }
-
-
-            let just_plaintexts: Vec<Vec<i64>> =
-                valid_plaintexts.iter().map(|(pt, _)| pt.clone()).collect();
-
-            let costs: Vec<i64> = valid_plaintexts
-                .iter()
-                .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
-                .collect();
-
-            valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-            // let costs: Vec<i64> = (0..valid_plaintexts.len() as i64).collect();
-
-            Self::add_allowed_assignments(
-                &mut cp_model,
-                &main_vars,
-                just_plaintexts,
-                costs,
-                &var_index_map,
-            );
-        }
-
-        pb.finish_with_message(format!("Finished finding tuples for t={}", t));
-
-        debug!("Done with pure brute-force for t={}", t);
-
-        (cp_model, var_index_map)
-    }
-
     fn process_cpsat_global<V>(
         &mut self,
         t_minus_1_assignments: &HashMap<Vec<i64>, Vec<Vec<i64>>>,
@@ -490,8 +320,8 @@ impl Translator {
     where
         V: Fn(&[i64], &[i64]) -> (bool, f64) + Sync + Send,
     {
-        let mut constrain_count = AtomicUsize::new(0);
-        let mut mini_constrain_count = AtomicUsize::new(0);
+        let constrain_count = AtomicUsize::new(0);
+        let mini_constrain_count = AtomicUsize::new(0);
 
         // ------------------------------------------------------------------------
         // PHASE 1: Parallel Dynamic Candidate Generation
@@ -622,24 +452,11 @@ impl Translator {
             mini_constrain_count.load(std::sync::atomic::Ordering::Relaxed)
         );
 
-        for (enc_t_tuple, mut valid_plaintexts) in table_constraints.clone() {
+        for (enc_t_tuple, valid_plaintexts) in table_constraints.clone() {
             let main_vars: Vec<_> = enc_t_tuple
                 .iter()
                 .map(|rec| *self.enc_id_to_intvar.get(rec).unwrap())
                 .collect();
-
-            // if !self.perfect {
-            //     let trunk_percent = *self.trunc_amount.get(t).unwrap_or(&10) as f64;
-            //
-            //     // 2. Calculate the number of items that percentage represents based on the current length.
-            //     let keep_count =
-            //         ((valid_plaintexts.len() as f64) * (trunk_percent / 100.0)).round() as usize;
-            //
-            //     // 3. Sort and truncate using the calculated count.
-            //     valid_plaintexts.par_sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-            //     valid_plaintexts.truncate(keep_count);
-            // }
-
 
             let just_plaintexts: Vec<Vec<i64>> =
                 valid_plaintexts.iter().map(|(pt, _)| pt.clone()).collect();
@@ -666,9 +483,6 @@ impl Translator {
                 .iter()
                 .map(|(_, prob)| (prob.powf(2.0) * CpModel::COST_SCALE).round() as i64)
                 .collect();
-
-            valid_plaintexts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-            // let costs: Vec<i64> = (0..valid_plaintexts.len() as i64).collect();
 
             Self::add_allowed_assignments(
                 &mut mini_model,

@@ -1505,7 +1505,7 @@ mod tests {
 
     /// 4 records, 6 values each; `err` = distance of a pair / record holding the wrong values. eps = 1.
     fn start(err: f64, levels: Vec<f64>, mem_gb: f64) -> (Option<Vec<ScoredReconstruction>>, LnsSummary) {
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for v in 0..4 {
             t1.table_constraints.push(TableConstraint {
@@ -1552,7 +1552,7 @@ mod tests {
 
     #[test]
     fn bernstein_backbone_enumerates_up_to_target() {
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for v in 0..4 {
             t1.table_constraints.push(TableConstraint {
@@ -1680,7 +1680,7 @@ mod tests {
         let vc = (m as f64).log2().floor() as usize + 1;
         let eps = ((0.5 / m as f64) * (vc as f64 + 10.0f64.ln())).sqrt();
 
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = n;
         for v in 0..n {
             t1.table_constraints.push(TableConstraint {
@@ -1800,7 +1800,7 @@ mod tests {
     fn stops_at_first_feasible_level_without_padding_to_target() {
         // Only assignment [0, 1, 2, 3] has error <= 0.3; wrong values have error 0.6 (valid at f=1.0).
         // Even with target_outputs = 10, ortools_start must stop at f=0.3 and return ONLY that 1 DB.
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for v in 0..4 {
             t1.table_constraints.push(TableConstraint {
@@ -1888,7 +1888,7 @@ mod tests {
         assert!((1..=n_cells / 2).contains(&inside_count), "inside_count={inside_count}");
 
         // Soundness check of ac_prefilter on a tiny 3-var instance.
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 3;
         for v in 0..3 {
             t1.table_constraints.push(TableConstraint {

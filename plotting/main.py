@@ -1,17 +1,23 @@
 import os
-import json
 import matplotlib.pyplot as plt
-from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from tqdm import tqdm
-
-import plot_grid_mse
-from data_loader import build_box_data, ensure_box_data, ensure_box_jsons, load_grid_mse_data, load_convex_mse_data, load_running_time_data, load_running_time_lines_data, \
-    load_limits_samples_mse, with_own_grid_datasets
+from data_loader import (
+    ensure_box_jsons,
+    load_grid_mse_data,
+    load_convex_mse_data,
+    load_running_time_data,
+    load_running_time_lines_data,
+    with_own_grid_datasets,
+)
 from plot_boxplots_mse import plot_mse_boxplots
 from plot_grid_mse import plot_grid_by_mse
 from plot_convex_mse import plot_convex_mse
-from plot_histograms import ensure_histogram_jsons, plot_reconstruction_histograms, plot_reconstruction_histograms_parallel, plot_lama_flat_distributions, plot_lama_noise_distributions
+from plot_histograms import (
+    ensure_histogram_jsons,
+    plot_reconstruction_histograms_parallel,
+    plot_lama_flat_distributions,
+    plot_lama_noise_distributions,
+)
 from plot_falzon import plot_falzon_histograms
 from plot_falzon_any import plot_falzon_any_histograms
 from plot_falzon_guarantees import plot_falzon_guarantees
@@ -29,12 +35,14 @@ from globals_vars import (
     LINE_WIDTH,
     MARKER_SIZE,
 )
-from plot_limits_samples import print_limits_samples_latex
-
-from print_time_per_recon_table import print_time_per_recon_latex
-from print_noise_table import load_noise_data, print_noise_latex, save_noise_csv, \
-    load_noise_sweep_data, print_noise_sweep_latex, save_noise_sweep_csv
-from plot_limits_time_per_recon import plot_limits_time_per_recon
+from print_noise_table import (
+    load_noise_data,
+    print_noise_latex,
+    save_noise_csv,
+    load_noise_sweep_data,
+    print_noise_sweep_latex,
+    save_noise_sweep_csv,
+)
 from spatial_reconstructions import plot_3d_reconstruction, plot_spatial_reconstruction
 from dump_3d_points import dump_3d_points
 
@@ -48,18 +56,6 @@ COLORS = {
     'remin': '#009E73',  # Green
     'reminp': '#CC79A7',  # Purple (REMIN+)
     'falzon': '#D55E00',  # Vermilion (Falzon et al.)
-}
-
-DIST_COLORS = {
-    'uniform': '#56B4E9',  # Sky Blue
-    'gaussian': '#E69F00',  # Orange
-    'beta': '#009E73',  # Bluish Green
-}
-
-DIST_MARKERS = {
-    'uniform': 'o',
-    'gaussian': 's',
-    'beta': '^',
 }
 
 MARKERS = {
@@ -96,16 +92,6 @@ SCORE_LABEL = "MSE (log)"  # y-axis title of both plots, whatever SCORE is
 # database (an oracle, must be disclosed), a number = closest to all outputs at that query percent.
 # {} = everything as saved.
 LAMA_ALIGN = {"uniform": (1.0, 1)}
-
-
-def _write_box_json(base_dir, db, distributions, methods, query_percents, grid=DEFAULT_GRID, score=SCORE, workers=1,
-                    rebuild=False):
-    """Worker for the box-plot loop: build or reuse one dataset's box JSON + .npz sidecar; returns the JSON path.
-    workers: processes this dataset may use for its boxes (build_box_data(workers=...))."""
-    tag = ("_pairwise" if score == "pairwise" else "") + ("_aligned" if LAMA_ALIGN else "")
-    path = f"../figures/box/{db}_{grid}_mse_distribution_boxplot{tag}.json"
-    return ensure_box_data(base_dir, db, distributions, methods, query_percents, path, grid=grid, score=score,
-                           workers=workers, lama_align=LAMA_ALIGN, rebuild=rebuild)
 
 
 def setup_sleek_style():
@@ -273,14 +259,49 @@ if __name__ == "__main__":
     # # ---------------------------------------------------------
     # print("Generating LAMa TV-noise Histogram Plots...")
     # # One figure per distribution, one row per dataset; Spitz on top (TV titles), Paris at the bottom (x label)
-    # # Written to OUTPUT_DIR/tv_noise_hist/histogram_<db>_<dist>_tv.pdf
+    # # Written to OUTPUT_DIR/histogram_<db>_<dist>_p<pct>_tv.pdf
     # tv_rows = ["spitz", "busstop", "cali", "drink", "highway", "shopparis"]
     # for tv_pct in (0.05, 0.3):   # files histogram_<db>_<dist>_p<pct>_tv.pdf
     #     for noise_dist in ["uniform", "gaussian", "beta"]:
     #         for db in tv_rows:
     #             plot_lama_noise_distributions(BASE_DIR, db, OUTPUT_DIR, dist=noise_dist, noises=(0.01, 0.03, 0.05),
-    #                                           grid=("50x50_pad10"), query_pct=tv_pct,
+    #                                           grid=("50x50", "50x50_pad10"), query_pct=tv_pct,
     #                                           show_titles=(db == tv_rows[0]), show_xlabel=(db == tv_rows[-1]))
+
+    # # ---------------------------------------------------------
+    # # Falzon et al. Histograms (50x50, 100% queries)
+    # # ---------------------------------------------------------
+    # falzon_grid = (49, 49)
+    # for db in datasets:
+    #     paths = {
+    #         d: (
+    #             f"../figures/histogram_mse_sol_num/mse_histogram_{db}_{d}.json",
+    #             f"{BASE_DIR}/50x50/{db}/limits/{db}_{d}_e0_d0.9_reconstruction.json",
+    #         )
+    #         for d in distributions
+    #     }
+    #     plot_falzon_histograms(paths, falzon_grid, db, OUTPUT_DIR, COLORS, LABELS)
+    #     plot_falzon_any_histograms(paths, falzon_grid, db, OUTPUT_DIR, COLORS, LABELS)
+    # for d in distributions:
+    #     gpaths = {
+    #         db: (
+    #             f"../figures/histogram_mse_sol_num/mse_histogram_{db}_{d}.json",
+    #             f"{BASE_DIR}/50x50/{db}/limits/{db}_{d}_e0_d0.9_reconstruction.json",
+    #         )
+    #         for db in datasets
+    #     }
+    #     plot_falzon_guarantees(gpaths, falzon_grid, d, OUTPUT_DIR, COLORS, LABELS)
+
+    # # ---------------------------------------------------------
+    # # Running Time Bar & Line Plots
+    # # ---------------------------------------------------------
+    # time_data = load_running_time_data(BASE_DIR, datasets, methods, distributions, grid=DEFAULT_GRID)
+    # for db in datasets:
+    #     plot_running_time_bar(time_data, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, LABELS)
+    # time_lines = load_running_time_lines_data(BASE_DIR, datasets, methods, distributions,
+    #                                           grid=DEFAULT_GRID, limits_grid=DEFAULT_GRID)
+    # for db in datasets:
+    #     plot_running_time_lines(time_lines, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS)
 
     # print("Generating 2D Spatial Reconstruction Plots...")
     # for db in datasets:

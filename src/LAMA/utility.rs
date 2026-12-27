@@ -1,6 +1,5 @@
 use crate::{Coord, DomPair, Record};
-use itertools::Itertools;
-use log::{debug, info};
+use log::debug;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -21,19 +20,6 @@ pub fn encloses(outer: &DomPair, inner: &DomPair) -> bool {
     let upper_check = dominates(&outer.1, &inner.1);
 
     lower_check && upper_check
-}
-
-// Helper for L1 distance calculation
-pub fn _l1_distance(p1: &[Coord], p2: &[Coord]) -> u64 {
-    p1.iter().zip(p2.iter()).map(|(a, b)| a.abs_diff(*b)).sum()
-}
-
-pub fn get_all_dominating_values(v: &[Coord], largest_rec: &[Coord]) -> Vec<Record> {
-    v.iter()
-        .zip(largest_rec.iter()) // Pair each v_val with its specific dimension's max
-        .map(|(&v_val, &max_val)| v_val..=max_val)
-        .multi_cartesian_product()
-        .collect()
 }
 
 // Define an Enum to avoid string comparisons in the hot loop
@@ -133,83 +119,6 @@ pub fn find_valid_solution(
     }
 
     (best_universe, max_matches)
-}
-
-pub fn check_isomorphism(
-    responses: &HashMap<i64, i64>,
-    rows: i64,
-    cols: i64,
-) -> Option<&'static str> {
-    // 2. Build the solver's actual mapping: True_Plaintext_ID -> Guessed_Plaintext_ID
-    let mut true_to_guessed = HashMap::new();
-    for (encrypted_alias, guessed_id) in responses {
-        true_to_guessed.insert(encrypted_alias, *guessed_id);
-    }
-
-    let max_r = rows - 1;
-    let max_c = cols - 1;
-
-    // Helper closures to translate between 1D IDs and 2D Coordinates
-    // This matches the math from your `flatten_nd` function
-    let to_coord = |id: i64| -> (i64, i64) { (id / cols, id % cols) };
-    let to_id = |r: i64, c: i64| -> i64 { r * cols + c };
-
-    // 3. Define the 8 valid geometric transformations for a 2D grid
-    let transformations: Vec<(&str, Box<dyn Fn(i64, i64) -> (i64, i64)>)> = vec![
-        ("Identity (Perfect Match)", Box::new(|r, c| (r, c))),
-        ("Rotated 90°", Box::new(move |r, c| (c, max_r - r))),
-        ("Rotated 180°", Box::new(move |r, c| (max_r - r, max_c - c))),
-        ("Rotated 270°", Box::new(move |r, c| (max_c - c, r))),
-        (
-            "Reflected Horizontal (Flip Y)",
-            Box::new(move |r, c| (r, max_c - c)),
-        ),
-        (
-            "Reflected Vertical (Flip X)",
-            Box::new(move |r, c| (max_r - r, c)),
-        ),
-        ("Reflected Main Diagonal", Box::new(|r, c| (c, r))),
-        (
-            "Reflected Anti-Diagonal",
-            Box::new(move |r, c| (max_c - c, max_r - r)),
-        ),
-    ];
-
-    // 4. Test the solver's mapping against each transformation
-    for (name, transform) in transformations {
-        let mut is_match = true;
-
-        for (&true_id, &guessed_id) in &true_to_guessed {
-            let (r, c) = to_coord(*true_id);
-            let (trans_r, trans_c) = transform(r, c);
-            let expected_guessed_id = to_id(trans_r, trans_c);
-
-            if guessed_id != expected_guessed_id {
-                is_match = false;
-                break;
-            }
-        }
-
-        // If all points conform to this specific transformation, we cracked it
-        if is_match {
-            return Some(name);
-        }
-    }
-
-    None
-}
-
-pub fn binomial_coefficient(n: usize, t: usize) -> u64 {
-    if t > n {
-        return 0;
-    }
-    // Take advantage of symmetry: C(n, t) == C(n, n-t)
-    let t = std::cmp::min(t, n - t);
-    let mut result = 1u64;
-    for i in 1..=t {
-        result = result * (n as u64 - i as u64 + 1) / (i as u64);
-    }
-    result
 }
 
 #[cfg(test)]

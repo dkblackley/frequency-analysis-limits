@@ -195,7 +195,7 @@ def plot_mse_boxplots(json_path, dataset, distributions, output_dir, method_orde
         ax.grid(True, zorder=0, axis='y', which='major', linestyle='--', alpha=1.0)
 
         if ax == axes[0]:
-            ax.set_ylabel(f'{ylabel}' if log else ylabel, fontsize=FONT_SIZE_LABEL)
+            ax.set_ylabel(ylabel if (not log or '(log)' in ylabel) else f'{ylabel} (log)', fontsize=FONT_SIZE_LABEL)
 
     if yticks is not None:  # fixed keys, axis exactly from the lowest to the highest key (shared y-axis)
         for ax in axes:

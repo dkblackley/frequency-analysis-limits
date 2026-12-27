@@ -1901,7 +1901,7 @@ mod tests {
     fn pool_saturation_stops_early_on_rigid_instance() {
         // 4 records with 3 candidates each, where only the unique assignment [0, 1, 2, 3]
         // has every pair within epsilon (rigid space: 1 consistent DB << target_outputs = 250).
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for v in 0..4 {
             t1.table_constraints.push(TableConstraint {
@@ -1945,7 +1945,7 @@ mod tests {
     fn phase2_single_restart_reaches_target_outputs() {
         // 6 records with 12 distinct values available, every pair valid: single restart should
         // easily collect all 250 distinct consistent DBs without hitting the old 130-attempt cap.
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 6;
         let all_vals: Vec<Vec<i64>> = (0..12).map(|x| vec![x]).collect();
         let all_costs: Vec<i64> = vec![0; 12];
@@ -1982,7 +1982,7 @@ mod tests {
         let truth = vec![flat(2, 2), flat(3, 2), flat(2, 3), flat(4, 3)];
         let shifted = vec![flat(3, 2), flat(4, 2), flat(3, 3), flat(5, 3)];
 
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for (v, &tv) in truth.iter().enumerate() {
             let mut vals = Vec::new();
@@ -2006,7 +2006,7 @@ mod tests {
     #[test]
     fn polish_repairs_t1_only_violation() {
         // Record 0 starts at value 9, which is NOT in its t=1 table ({0}), while all pairs are valid.
-        let mut t1 = CpModel::new(None);
+        let mut t1 = CpModel::new();
         t1.num_vars = 4;
         for v in 0..4 {
             t1.table_constraints.push(TableConstraint {
@@ -2030,7 +2030,7 @@ mod tests {
         let n = 6usize;
         let cells = 9i64;
         for case in 0..30 {
-            let mut t1 = CpModel::new(None);
+            let mut t1 = CpModel::new();
             t1.num_vars = n;
             for v in 0..n {
                 let mut vals = Vec::new();

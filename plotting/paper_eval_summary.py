@@ -70,17 +70,19 @@ def space(grid, db, dist, method, q):
 
 def hull_stats(A, true):
     """One convex hull per record over all databases (A: (#DBs, #records, dims)). Returns
-    (centroid MSE, diameter MSE, ball MSE) exactly as data_loader.compute_dataset_metrics(ball=True), plus the
-    max over records of the Euclidean distance of each placement to the truth (tab:output_quality)."""
+    (centroid MSE, diameter MSE, ball MSE) matching data_loader.compute_dataset_metrics(ball=True)
+    (mass centroid over all databases), plus the max per-record Euclidean distance to the truth."""
     cents, mids, balls = np.empty_like(true), np.empty_like(true), np.empty_like(true)
+    dims = true.shape[1]
+    mass_centroids = A.mean(axis=0)
     for i in range(true.shape[0]):
         v = np.unique(A[:, i], axis=0)
-        if len(v) > 2:
+        if len(v) > dims:
             try:
                 v = v[ConvexHull(v).vertices]
             except Exception:
                 pass
-        cents[i] = v.mean(0)
+        cents[i] = mass_centroids[i]
         if len(v) > 1:
             dm = cdist(v, v)
             a, b = np.unravel_index(dm.argmax(), dm.shape)
@@ -88,7 +90,6 @@ def hull_stats(A, true):
         else:
             mids[i] = v[0]
         balls[i] = min_enclosing_ball(v)[0]
-    dims = true.shape[1]
     out = {}
     for key, pts in (("cent", cents), ("diam", mids), ("ball", balls)):
         d = pts - true

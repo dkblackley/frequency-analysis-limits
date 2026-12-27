@@ -1,11 +1,7 @@
-// Adjust imports as necessary for DomPair
-use crate::dataloader::tester::testDB;
-use crate::dataloader::{flatten_dompair, flatten_nd, unflatten_nd, Searchable};
-use crate::LAMA::selector::Selector;
-use crate::LAMA::utility::{encloses, get_mbq, DistributionType};
-use crate::{Coord, DomPair, Probability, Record, Value};
+use crate::dataloader::Searchable;
+use crate::LAMA::utility::DistributionType;
+use crate::{DomPair, Probability, Value};
 use indicatif::{ParallelProgressIterator, ProgressBar};
-use itertools::Itertools;
 use log::{debug, error, info, warn};
 use rand::distributions::WeightedIndex;
 use rand::rngs::StdRng;
@@ -13,26 +9,19 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use statrs::distribution::{Beta, Continuous, Normal};
-use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub struct QueryDistribution<'a> {
-    encrypted_db: &'a Box<dyn Searchable + Sync>,
+pub struct QueryDistribution {
     pub pairs: Vec<DomPair>,
-    weights: Vec<f64>,
     pub dom_pair_to_known_raw_weight: FxHashMap<DomPair, f64>,
     pub mbq_to_cumulative_prob: FxHashMap<DomPair, Probability>,
-    pub cumulative_probs_and_dom_pairs: Vec<(Probability, DomPair)>,
     pub total_weight: f64,
     pub sampler: WeightedIndex<f64>,
-    pub dist: DistributionType,
-    pub lowest_rec: Vec<Value>,
-    pub largest_rec: Vec<Value>,
 }
 
-impl<'a> QueryDistribution<'a> {
+impl QueryDistribution {
     pub fn new(
         pairs: Vec<DomPair>,
-        encrypted_db: &'a Box<dyn Searchable + Sync>,
+        encrypted_db: &Box<dyn Searchable + Sync>,
         dist: DistributionType,
     ) -> Box<Self> {
         Self::new_with_noise(pairs, encrypted_db, dist, 0.0)
@@ -43,22 +32,21 @@ impl<'a> QueryDistribution<'a> {
     /// probability therefore differs from the noiseless one by at most `noise`.
     pub fn new_with_noise(
         pairs: Vec<DomPair>,
-        encrypted_db: &'a Box<dyn Searchable + Sync>,
+        encrypted_db: &Box<dyn Searchable + Sync>,
         dist: DistributionType,
         noise: f64,
     ) -> Box<Self> {
         let (lowest_rec, largest_rec) = encrypted_db.get_dom_pair();
 
         info!("Beginning to set up {dist} distribution");
-        let (_probs_and_dom_pairs_raw, sampler, weights, total_weight, dom_pair_to_known_weight) =
-            match dist {
-                DistributionType::Uniform => Self::new_uniform_internal(pairs.clone()),
-                DistributionType::Gaussian => Self::new_gaussian(&pairs, &lowest_rec, &largest_rec),
-                DistributionType::Beta => Self::new_beta(&pairs, &lowest_rec, &largest_rec),
-                DistributionType::Flat => Self::new_flat(&pairs, encrypted_db),
-            };
+        let (sampler, weights, total_weight, dom_pair_to_known_weight) = match dist {
+            DistributionType::Uniform => Self::new_uniform_internal(&pairs),
+            DistributionType::Gaussian => Self::new_gaussian(&pairs, &lowest_rec, &largest_rec),
+            DistributionType::Beta => Self::new_beta(&pairs, &lowest_rec, &largest_rec),
+            DistributionType::Flat => Self::new_flat(&pairs, encrypted_db),
+        };
 
-        let (sampler, weights, total_weight, dom_pair_to_known_weight) = if noise > 0.0 {
+        let (sampler, _weights, total_weight, dom_pair_to_known_weight) = if noise > 0.0 {
             Self::add_noise(&pairs, &weights, total_weight, noise)
         } else {
             (sampler, weights, total_weight, dom_pair_to_known_weight)
@@ -89,26 +77,12 @@ impl<'a> QueryDistribution<'a> {
         );
 
         debug!("Finished computing true cumulative probabilities");
-        // Sequential Insertion Phase
-        let mut cumulative_probs_and_dom_pairs = Vec::with_capacity(pairs.len());
-        for (pair, &cum_prob) in &mbq_to_cumulative_prob {
-            cumulative_probs_and_dom_pairs.push((cum_prob, pair.clone()));
-        }
-        // probs_and_dom_pairs.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-
-        debug!("Done pre-computing probability dist");
         Box::new(Self {
-            encrypted_db,
             pairs,
-            weights,
             dom_pair_to_known_raw_weight: dom_pair_to_known_weight,
             mbq_to_cumulative_prob,
-            cumulative_probs_and_dom_pairs,
             total_weight,
             sampler,
-            dist,
-            lowest_rec,
-            largest_rec,
         })
     }
 
@@ -181,91 +155,8 @@ impl<'a> QueryDistribution<'a> {
         final_probs
     }
 
-    /// The core math logic! Returns the sum of probabilities of all queries that ENCLOSE the target MBQ.
-    fn compute_cumulative_prob(
-        mbq: &DomPair,
-        dist: &DistributionType,
-        lowest_rec: &[Value],
-        largest_rec: &[Value],
-        dom_pair_to_known_prob: &FxHashMap<DomPair, f64>,
-        //dom_pair_slice: &[(DomPair, f64)], // Now a sorted flat slice
-        total_weight: f64,
-    ) -> Probability {
-        match dist {
-            DistributionType::Uniform => {
-                // This is faster than a hash lookup for uniform (I think)
-                let mut dominated_vals: u64 = 1;
-                for (&l_val, &min_val) in mbq.0.iter().zip(lowest_rec.iter()) {
-                    dominated_vals *= (l_val - min_val + 1) as u64;
-                }
-                let mut dominating_vals: u64 = 1;
-                for (&u_val, &max_val) in mbq.1.iter().zip(largest_rec.iter()) {
-                    dominating_vals *= (max_val - u_val + 1) as u64;
-                }
-                let count = (dominated_vals * dominating_vals) as f64;
-                count / total_weight
-            }
-
-            _ => {
-                // Every other dist: Sum Cartesian space of enclosing queries.
-                let (target_lower, target_upper) = mbq;
-
-                let lower_combos = lowest_rec
-                    .iter()
-                    .zip(target_lower.iter())
-                    .map(|(&min_val, &t_val)| min_val..=t_val)
-                    .multi_cartesian_product();
-
-                let upper_combos = target_upper
-                    .iter()
-                    .zip(largest_rec.iter())
-                    .map(|(&t_val, &max_val)| t_val..=max_val)
-                    .multi_cartesian_product();
-
-                // Parallelize the evaluation of the cartesian product space
-                let true_prob: f64 = lower_combos
-                    .cartesian_product(upper_combos)
-                    //.par_bridge() //
-                    .map(|(c_lower, c_upper)| {
-                        // Look up the weight, default to 0.0 if not found, then return it to be summed
-                        *dom_pair_to_known_prob
-                            .get(&(c_lower, c_upper))
-                            .unwrap_or(&0.0)
-                    })
-                    .sum(); // Rayon handles the thread-safe accumulation here
-
-                true_prob / total_weight
-            }
-        }
-    }
-
     pub fn cumulative_prob_lookup(&self, query: &DomPair) -> Probability {
         self.mbq_to_cumulative_prob.get(query).unwrap().clone()
-    }
-
-    // pub fn get_cumulative_prob(&self, p0: &DomPair) -> Probability {
-    //     *self.mbq_to_cumulative_prob.get(p0).unwrap_or(&0.0)
-    // }
-
-    pub fn get_candidate_pairs_by_probability(
-        &self,
-        observed_prob: Probability,
-        epsilon: f64,
-    ) -> Vec<DomPair> {
-        let lower_bound = observed_prob - epsilon;
-        let upper_bound = observed_prob + epsilon;
-
-        let start_idx = self
-            .cumulative_probs_and_dom_pairs
-            .partition_point(|x| x.0 < lower_bound);
-        let end_idx = self
-            .cumulative_probs_and_dom_pairs
-            .partition_point(|x| x.0 <= upper_bound);
-
-        self.cumulative_probs_and_dom_pairs[start_idx..end_idx]
-            .iter()
-            .map(|(_, pair)| pair.clone())
-            .collect()
     }
 
     /// Perturbs `p` (from `weights`) to a valid distribution `p'` at exact total variation
@@ -420,38 +311,15 @@ impl<'a> QueryDistribution<'a> {
     }
 
     fn new_uniform_internal(
-        pairs: Vec<DomPair>,
-    ) -> (
-        Vec<(f64, DomPair)>,
-        WeightedIndex<f64>,
-        Vec<f64>,
-        f64,
-        FxHashMap<DomPair, f64>,
-    ) {
+        pairs: &[DomPair],
+    ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
         let weights = vec![1.0; pairs.len()];
-        let weights_clone = weights.clone();
         let total_weight = pairs.len() as f64;
         let sampler = WeightedIndex::new(&weights).unwrap();
+        let dom_pair_to_known_prob: FxHashMap<DomPair, f64> =
+            pairs.iter().map(|p| (p.clone(), 1.0)).collect();
 
-        let probs_and_pairs: Vec<_> = pairs
-            .into_par_iter()
-            .progress()
-            .zip(weights.par_iter())
-            // Destructure the reference here with &w
-            .map(|(p, &w)| (w, p))
-            .collect();
-        let mut dom_pair_to_known_prob: FxHashMap<DomPair, f64> = FxHashMap::default();
-        for (prob, pair) in &probs_and_pairs {
-            dom_pair_to_known_prob.insert(pair.clone(), *prob);
-        }
-
-        (
-            probs_and_pairs,
-            sampler,
-            weights_clone,
-            total_weight,
-            dom_pair_to_known_prob,
-        )
+        (sampler, weights, total_weight, dom_pair_to_known_prob)
     }
 
     /// Linearly axis-weighted query coordinate `u in (0, 1)`:
@@ -487,13 +355,7 @@ impl<'a> QueryDistribution<'a> {
         pairs: &[DomPair],
         lowest_rec: &[Value],
         largest_rec: &[Value],
-    ) -> (
-        Vec<(f64, DomPair)>,
-        WeightedIndex<f64>,
-        Vec<f64>,
-        f64,
-        FxHashMap<DomPair, f64>,
-    ) {
+    ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
         // Normalized equivalent of REMIN's Normal(Q / 2, Q / 5) over u in (0, 1).
         let sizes: Vec<usize> = lowest_rec
             .iter()
@@ -533,30 +395,14 @@ impl<'a> QueryDistribution<'a> {
         let sampler = WeightedIndex::new(&weights).expect("Failed to create WeightedIndex");
         debug!("Finished creating WeightedIndex sampler");
 
-        // Store each pairs probability of being sampled in a vec
-        let mut weight_pair: Vec<(f64, DomPair)> = weights
-            .par_iter()
-            .copied()
-            .zip(pairs.par_iter().cloned())
-            .progress()
-            .collect();
-        weight_pair.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        debug!("Finished storing and sorting weight pairs");
-
-        (weight_pair, sampler, weights, total_weight, dom_to_weight)
+        (sampler, weights, total_weight, dom_to_weight)
     }
 
     pub fn new_beta(
         pairs: &[DomPair],
         lowest_rec: &[Value],
         largest_rec: &[Value],
-    ) -> (
-        Vec<(f64, DomPair)>,
-        WeightedIndex<f64>,
-        Vec<f64>,
-        f64,
-        FxHashMap<DomPair, f64>,
-    ) {
+    ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
         let sizes: Vec<usize> = lowest_rec
             .iter()
             .zip(largest_rec.iter())
@@ -591,17 +437,7 @@ impl<'a> QueryDistribution<'a> {
         let sampler = WeightedIndex::new(&weights).expect("Failed to create WeightedIndex");
         debug!("Finished creating WeightedIndex sampler");
 
-        let mut weight_pair: Vec<(f64, DomPair)> = weights
-            .par_iter()
-            .copied()
-            .zip(pairs.par_iter().cloned())
-            .progress()
-            .collect();
-        debug!("Finished storing weight pairs");
-        weight_pair.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        debug!("Finished storing and sorting weight pairs");
-
-        (weight_pair, sampler, weights, total_weight, dom_to_weight)
+        (sampler, weights, total_weight, dom_to_weight)
     }
 
     /// Bijective index for a 1D interval `[lo, hi]` with `0 <= lo <= hi < size`,
@@ -658,14 +494,8 @@ impl<'a> QueryDistribution<'a> {
     /// ~100 MB and <1 s on 70x70 instead of hours and >50 GB).
     pub fn new_flat(
         pairs: &[DomPair],
-        encrypted_db: &'a Box<dyn Searchable + Sync + 'static>,
-    ) -> (
-        Vec<(f64, DomPair)>,
-        WeightedIndex<f64>,
-        Vec<f64>,
-        f64,
-        FxHashMap<DomPair, f64>,
-    ) {
+        encrypted_db: &Box<dyn Searchable + Sync>,
+    ) -> (WeightedIndex<f64>, Vec<f64>, f64, FxHashMap<DomPair, f64>) {
         let (low_pair, high_pair) = encrypted_db.get_dom_pair();
         let dims = low_pair.len();
         let (sizes, strides, total_q) = Self::mbq_layout(&low_pair, &high_pair);
@@ -775,7 +605,7 @@ impl<'a> QueryDistribution<'a> {
         });
 
         debug!("Flat distribution made (total_weight = {total_weight})");
-        (Vec::new(), sampler, weights, total_weight, mapping)
+        (sampler, weights, total_weight, mapping)
     }
 
     /// Exact noiseless `flat` cumulative enclosing probabilities indexed solely by MBQ L1
@@ -853,20 +683,17 @@ impl<'a> QueryDistribution<'a> {
         let probs = encl.into_iter().map(|e| e / total_weight).collect();
         (probs, total_weight)
     }
-
-    fn make_vec_to_prob_map(pairs: Vec<DomPair>, weights: Vec<f64>) -> FxHashMap<DomPair, f64> {
-        //let mut vec_to_index = FxHashMap::default();
-
-        pairs.into_par_iter().zip(weights.into_par_iter()).collect()
-        // for (pair, &weight) in pairs.into_par_iter().zip(weights.par_iter()) {
-        //     vec_to_index.insert(pair, weight);
-        // }
-        // vec_to_index
-    }
 }
 
-// TEST FUNCTIONS FOR FLAT DB ------------------------------------------------------------
-
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataloader::tester::testDB;
+    use crate::dataloader::unflatten_nd;
+    use crate::LAMA::selector::Selector;
+    use crate::LAMA::utility::encloses;
+    use crate::Record;
+    use std::collections::BTreeMap;
 
 #[test]
 fn test_exact_probability_matching_uniform() {
@@ -1196,7 +1023,6 @@ fn compute_flat_probs_by_l1_matches_new_flat() {
             fn get_name(&self) -> &str { "box" }
             fn do_search(&self, _: &Record, _: &Record) -> Vec<Value> { Vec::new() }
             fn get_dom_pair(&self) -> (Record, Record) { (self.low.clone(), self.high.clone()) }
-            fn decrypt_point(&self, v: &Value) -> Record { unflatten_nd(*v, &self.high, &self.low) }
             fn decrypt_point_f64(&self, v: &Value) -> Vec<f64> {
                 unflatten_nd(*v, &self.high, &self.low).into_iter().map(|x| x as f64).collect()
             }
@@ -1223,6 +1049,7 @@ fn compute_flat_probs_by_l1_matches_new_flat() {
             "max prob mismatch on {low:?}..{high:?}: {max_err:.3e}"
         );
     }
+}
 }
 
 

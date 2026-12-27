@@ -6,7 +6,6 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
 from globals_vars import (
-    FONT_SIZE_BIG_TITLE,
     FONT_SIZE_SUBTITLE,
     FONT_SIZE_LEGEND,
     FIG_WIDTH,
@@ -183,9 +182,16 @@ def plot_3d_reconstruction(json_filepath, output_dir):
     mid_vals = (all_pts.max(axis=0) + all_pts.min(axis=0)) * 0.5
     max_range = (all_pts.max(axis=0) - all_pts.min(axis=0)).max() / 2.0
 
+    method_titles = {
+        'centroid': 'Centroid Reconstruction',
+        'ball': 'Ball Reconstruction',
+        'diameter': 'Diameter Midpoint Reconstruction',
+        'lowest-cost': 'Lowest-Cost Reconstruction',
+    }
+    recon_title = method_titles.get(data.get("method", "centroid"), 'Centroid Reconstruction')
     axes_config = [
         (1, true_points, 'lightgrey', 'dimgrey', 'Ground Truth'),
-        (2, centroid_points, '#0072B2', 'white', 'Centroid Reconstruction')
+        (2, centroid_points, '#0072B2', 'white', recon_title)
     ]
 
     dot_scale = (FIG_WIDTH / 3.5) ** 1.3

@@ -1,7 +1,0 @@
-[env]
-CXXFLAGS = "-DOR_PROTO_DLL="
-LD_LIBRARY_PATH = "/opt/ortools/lib"
-
-[build]
-rustflags = ["-l", "protobuf"]
-target-dir = "/home/yelnat/.cargo-target/frequency_analysis_limits"

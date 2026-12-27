@@ -1,5 +1,4 @@
 use clap::Parser;
-use frequency_analysis_limits::plotting::post::export_to_geo_and_align;
 use frequency_analysis_limits::LAMA::{lama_attack, AttackOutcome, SampledSearch};
 use log::{debug, error, info};
 
@@ -13,17 +12,6 @@ pub struct Args {
     /// The path to the directory with files you want to load
     #[arg(short, long)]
     dir_path: String,
-    /// If you want to save/checkpoint progress
-    #[arg(short, long)]
-    save: bool,
-
-    /// Load checkpoints
-    #[arg(short, long)]
-    load: bool,
-
-    /// Skip the LAMA attack (e.g. to only run --post)
-    #[arg(long)]
-    skip_lama: bool,
 
     /// The identifier for the specific function to load the file
     #[arg(short, long)]
@@ -41,9 +29,6 @@ pub struct Args {
 
     #[arg(long, default_value = "uniform")]
     dist: String,
-
-    #[arg(long)]
-    post: bool,
 
     #[arg(long, default_value = "1.0")]
     query_percent: f64,
@@ -363,97 +348,74 @@ fn main() {
     }
     let effective_dir_path = ensure_padded_dataset(&args.dir_path, &args.name, args.padding);
 
-    if !args.skip_lama {
-        let job_start = std::time::Instant::now();
-        let mut written = false;
-        for attempt in 1..=args.max_pipeline_attempts.max(1) {
-            // later attempts only get what is left of the LNS budget, so the job still ends in time
-            let lns_hours = if args.lns_hours > 0.0 {
-                let left = args.lns_hours - job_start.elapsed().as_secs_f64() / 3600.0;
-                if left <= 0.0 {
-                    error!("No LNS time left for pipeline attempt {attempt}; giving up (nothing written)");
-                    break;
-                }
-                left
-            } else {
-                0.0
-            };
-            let outcome = lama_attack(
-                &args.name,
-                &effective_dir_path,
-                &args.dist,
-                &args.t,
-                &args.dim,
-                &args.padding,
-                &args.save,
-                &args.query_percent,
-                &args.dist_noise,
-                &SampledSearch {
-                    restarts: args.lns_restarts,
-                    lns_hours,
-                    max_rows_per_pair: args.lns_max_rows,
-                    outputs: args.lns_outputs,
-                    stall_steps: args.lns_stall_steps,
-                    near_pairs: args.lns_near_pairs,
-                    pipeline_attempt: attempt,
-                    start_secs: args.start_secs,
-                    start_solves: args.start_solves,
-                    start_mem_gb: args.start_mem_gb,
-                    lazy_pairs: args.lazy_pairs,
-                    symmetry_pick: !args.no_symmetry_pick,
-                    symmetry_secs: args.symmetry_secs,
-                    require_consistent: args.require_consistent,
-                    max_solutions: args.max_solutions,
-                    pool_stall_secs: args.lns_pool_stall_secs,
-                    pool_stall_restarts: args.lns_pool_stall_restarts,
-                    elite_every: args.lns_elite_every,
-                    related_fill: args.lns_related_fill,
-                    ortools_start: args.ortools_start,
-                    ortools_bernstein: !args.no_ortools_bernstein,
-                    ortools_z_levels: args.ortools_z_levels.clone(),
-                    ortools_levels: args.ortools_levels.clone(),
-                    ortools_backbone_k: args.ortools_backbone_k,
-                    ortools_secs: args.ortools_secs,
-                    ortools_opt_secs: args.ortools_opt_secs,
-                    ortools_opt_margin: args.ortools_opt_margin,
-                },
-            );
-            match outcome {
-                AttackOutcome::Finished => { written = true; break; }
-                AttackOutcome::Failed => break,
-                AttackOutcome::RestartNeeded | AttackOutcome::Inconsistent => {}
+    let job_start = std::time::Instant::now();
+    let mut written = false;
+    for attempt in 1..=args.max_pipeline_attempts.max(1) {
+        // later attempts only get what is left of the LNS budget, so the job still ends in time
+        let lns_hours = if args.lns_hours > 0.0 {
+            let left = args.lns_hours - job_start.elapsed().as_secs_f64() / 3600.0;
+            if left <= 0.0 {
+                error!("No LNS time left for pipeline attempt {attempt}; giving up (nothing written)");
+                break;
             }
-            let why = if outcome == AttackOutcome::Inconsistent { "no consistent database" } else { "no t = 1 start" };
-            if attempt == args.max_pipeline_attempts.max(1) {
-                error!("{why} in {attempt} pipeline attempts; giving up (nothing written)");
-            } else {
-                info!("{why}: restarting the whole pipeline (attempt {} of {})", attempt + 1, args.max_pipeline_attempts);
-            }
+            left
+        } else {
+            0.0
+        };
+        let outcome = lama_attack(
+            &args.name,
+            &effective_dir_path,
+            &args.dist,
+            &args.t,
+            &args.dim,
+            &args.padding,
+            &args.query_percent,
+            &args.dist_noise,
+            &SampledSearch {
+                restarts: args.lns_restarts,
+                lns_hours,
+                max_rows_per_pair: args.lns_max_rows,
+                outputs: args.lns_outputs,
+                stall_steps: args.lns_stall_steps,
+                near_pairs: args.lns_near_pairs,
+                pipeline_attempt: attempt,
+                start_secs: args.start_secs,
+                start_solves: args.start_solves,
+                start_mem_gb: args.start_mem_gb,
+                lazy_pairs: args.lazy_pairs,
+                symmetry_pick: !args.no_symmetry_pick,
+                symmetry_secs: args.symmetry_secs,
+                require_consistent: args.require_consistent,
+                max_solutions: args.max_solutions,
+                pool_stall_secs: args.lns_pool_stall_secs,
+                pool_stall_restarts: args.lns_pool_stall_restarts,
+                elite_every: args.lns_elite_every,
+                related_fill: args.lns_related_fill,
+                ortools_start: args.ortools_start,
+                ortools_bernstein: !args.no_ortools_bernstein,
+                ortools_z_levels: args.ortools_z_levels.clone(),
+                ortools_levels: args.ortools_levels.clone(),
+                ortools_backbone_k: args.ortools_backbone_k,
+                ortools_secs: args.ortools_secs,
+                ortools_opt_secs: args.ortools_opt_secs,
+                ortools_opt_margin: args.ortools_opt_margin,
+            },
+        );
+        match outcome {
+            AttackOutcome::Finished => { written = true; break; }
+            AttackOutcome::Failed => break,
+            AttackOutcome::RestartNeeded | AttackOutcome::Inconsistent => {}
         }
-        if args.require_consistent && !written {
-            error!("--require-consistent and no consistent result was written: exit code 3 so the job is retried");
-            std::process::exit(3);
+        let why = if outcome == AttackOutcome::Inconsistent { "no consistent database" } else { "no t = 1 start" };
+        if attempt == args.max_pipeline_attempts.max(1) {
+            error!("{why} in {attempt} pipeline attempts; giving up (nothing written)");
+        } else {
+            info!("{why}: restarting the whole pipeline (attempt {} of {})", attempt + 1, args.max_pipeline_attempts);
         }
     }
-
-    // Do post-processing - export to GeoJSON and align
-    if args.post {
-        let dir = &effective_dir_path;
-        let remin_path = format!("{dir}/{0}/remin", args.name,);
-        let less_path = format!("{dir}/{0}/even_less", args.name,);
-        let unique_name = format!(
-            "{0}_prob{1}.0_{2}",
-            args.name, args.query_percent, args.dist
-        );
-
-        export_to_geo_and_align(
-            dir,
-            &remin_path,
-            &less_path,
-            &unique_name,
-            &effective_dir_path,
-            &args.name,
-        );
+    if args.require_consistent && !written {
+        error!("--require-consistent and no consistent result was written: exit code 3 so the job is retried");
+        std::process::exit(3);
     }
 
     info!("Moriturus te saluto");

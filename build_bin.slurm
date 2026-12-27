@@ -11,7 +11,7 @@
 
 # Builds ./target/release/frequency_analysis_limits inside the container made by
 # build_and_push_container.sh. All system deps (cmake, clang/libclang, protobuf,
-# CBC) are in the image, so nothing else needs to be installed in /scratch.
+# optional OR-Tools) are in the image, so nothing else needs to be installed in /scratch.
 
 set -euo pipefail
 
@@ -44,11 +44,10 @@ if [ ! -e "$CONTAINER" ]; then
 fi
 mkdir -p "$CARGO_CACHE"
 
-# .cargo/config.toml points target-dir at a local home directory; override it so the
-# binary lands in ./target/release where the run_*.slurm scripts look for it.
+# Ensure the release binary lands in ./target/release where the run_*.slurm scripts look for it.
 export SINGULARITYENV_CARGO_TARGET_DIR="$SLURM_SUBMIT_DIR/target"
 export SINGULARITYENV_CARGO_HOME="$CARGO_CACHE"
-# Limit both Cargo and CMake (HiGHS) parallelism to the allocated CPUs.
+# Limit Cargo parallelism to the allocated CPUs.
 export SINGULARITYENV_CARGO_BUILD_JOBS="$SLURM_CPUS_PER_TASK"
 export SINGULARITYENV_CMAKE_BUILD_PARALLEL_LEVEL="$SLURM_CPUS_PER_TASK"
 

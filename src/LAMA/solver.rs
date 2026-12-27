@@ -16,22 +16,9 @@ use pumpkin_solver::{all_different, equals, table, Solver as PumpkinSolver};
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CpSolverStatus {
     Unknown = 0,
-    ModelInvalid = 1,
     Feasible = 2,
     Infeasible = 3,
     Optimal = 4,
-}
-
-impl From<i32> for CpSolverStatus {
-    fn from(val: i32) -> Self {
-        match val {
-            1 => CpSolverStatus::ModelInvalid,
-            2 => CpSolverStatus::Feasible,
-            3 => CpSolverStatus::Infeasible,
-            4 => CpSolverStatus::Optimal,
-            _ => CpSolverStatus::Unknown,
-        }
-    }
 }
 
 /// Solver Reconstruction as Constraint-Satisfaction.
@@ -75,11 +62,6 @@ impl Solver {
 
         let largest_val_i32 = largest_enc_val as i32;
 
-        // // Parallel Partitioning Across 64 Cores
-        // let all_solutions = if model.limit.is_some() {
-        //     // Sampled setting (limit is only Some when !perfect): best-fitting databases, no enumeration
-        //     model.sampled_reconstructions(largest_enc_val)
-        // } else
         let all_solutions = if get_one {
             // Single thread, break on first result
             Self::solve_partition(model, largest_val_i32, None, true)
@@ -122,9 +104,6 @@ impl Solver {
             let mut found_vals = Vec::new();
             let mut orig_appear = false;
 
-            let orig_sol = all_solutions[0][ids.0 as usize];
-
-
             for i in 0..total_solutions {
                 let extra_sol = all_solutions[i][ids.0 as usize];
                 if extra_sol == ids.1 {
@@ -163,16 +142,18 @@ impl Solver {
         if let Some(fixed_val) = fixed_val_for_var_0 {
             if model.num_vars > 0 {
                 let tag = solver.new_constraint_tag();
-                solver.add_constraint(
-                    equals(vec![solver_vars[0]], fixed_val, tag)
-                ).post();
+                let _ = solver
+                    .add_constraint(equals(vec![solver_vars[0]], fixed_val, tag))
+                    .post();
             }
         }
 
         // 3. AllDifferent global constraint
         if model.all_different {
             let tag = solver.new_constraint_tag();
-            solver.add_constraint(all_different(solver_vars.clone(), tag)).post();
+            let _ = solver
+                .add_constraint(all_different(solver_vars.clone(), tag))
+                .post();
         }
 
         // 4. Allowed Assignments (Table Constraints)
@@ -185,7 +166,7 @@ impl Solver {
                 .collect();
 
             let tag = solver.new_constraint_tag();
-            solver.add_constraint(table(vars, tuples, tag)).post();
+            let _ = solver.add_constraint(table(vars, tuples, tag)).post();
         }
 
         // 5. Execute search using Pumpkin's native Iterator

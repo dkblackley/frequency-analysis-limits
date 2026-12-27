@@ -22,12 +22,15 @@ MSE conventions (same as the rest of plotting/):
 Reconstruction space in the probabilistic (sampled-query) tables, items 2b and 4:
   * LAMa: every database it output (up to 1000; fewer if that is all the run produced).
   * LAMa's databases are scored as saved (no orientation from the truth; data_loader ORIENTATION note).
-  * DEFAULT (--baseline-space fit): Even Less / Remin: SWEEP_SAMPLES (1000) placements from
+  * --baseline-space fit (default 2026-12-09 .. 2026-12-15): Even Less / Remin: SWEEP_SAMPLES (= data_loader.BASELINE_SAMPLES, 1000) placements from
     data_loader.fit_placement_space: random horizontal flip, rotation (0, 10, ..., 350; flip + 180 = vertical flip) and shift (pushed 0..N-1 cells from
     a random grid corner); the scale is selected naturally as part of the shift, the largest that still fits
     (a push of N-1 both ways gives a 1 x 1 box, no push the full grid). See its docstring for why the scale is
     not drawn independently.
-  * --baseline-space grid (old default): SWEEP_SAMPLES (1000) databases drawn uniformly from every placement of the
+  * DEFAULT (--baseline-space grid_extended, since 2026-12-18): SWEEP_SAMPLES placements from
+    data_loader.grid_extended_placement_space: reflection, 45-degree rotations, fitted in 0.1, 0.2, ..., 2.5 x the
+    grid side, shifted 0..N-1 cells right and up (never left / down); kept, off-grid records included, if at least one record is on the grid.
+  * --baseline-space grid (default 2026-12-15 .. 2026-12-18 and before 2026-12-09): SWEEP_SAMPLES (= data_loader.BASELINE_SAMPLES, 1000) databases drawn uniformly from every placement of the
     embedding on the N x N grid (data_loader.grid_placement_space):
     bounding box scaled to any w x h cells (w, h = 1..N), optionally reflected, rotated by any whole degree
     0..359 (reflection + rotation covers the horizontal / vertical / diagonal flips), shifted by whole cells,
@@ -55,8 +58,9 @@ import zlib
 
 import numpy as np
 
-from data_loader import (calculate_mse, compute_dataset_metrics, generate_sampled_reconstructions,
-                         grid_placement_space, fit_placement_space, mass_centroid_mse, procrustes_align)
+from data_loader import (BASELINE_SAMPLES, ROT_STEP, calculate_mse, compute_dataset_metrics, generate_sampled_reconstructions,
+                         grid_extended_placement_space, grid_placement_space, fit_placement_space, grid_sides,
+                         mass_centroid_mse, procrustes_align)
 from falzon import falzon_mse_distribution
 from globals_vars import format_db_name
 
@@ -178,7 +182,7 @@ def bbox_align_candidates(embedding, n):
     return [np.column_stack(o) for o in orients]
 
 
-SWEEP_SAMPLES = 1000
+SWEEP_SAMPLES = BASELINE_SAMPLES  # data_loader.py (env BASELINE_SAMPLES)
 SWEEP_SHIFTS = [-5.0, -2.0, 0.0, 2.0, 5.0]
 SWEEP_ANGLES = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330]
 SWEEP_SCALES = [1.0, 0.9, 1.1]
@@ -233,7 +237,7 @@ def box_reconstruction_space(embedding, n, seed, num_samples=SWEEP_SAMPLES):
     return clouds
 
 
-BASELINE_SPACE = os.environ.get("REBUTTAL_BASELINE_SPACE", "fit")  # set from --baseline-space
+BASELINE_SPACE = os.environ.get("REBUTTAL_BASELINE_SPACE", "grid_extended")  # set from --baseline-space
 
 
 def config_seed(*parts):
@@ -250,9 +254,10 @@ def load_baseline_space(grid, db, dist, method, query_pct, n):
         return None, None
     true = np.array([p["true"] for p in data], dtype=float)
     emb, seed = [p["reconstructed"] for p in data], config_seed(grid, db, dist, method, query_pct)
-    # EXPERIMENT knob for the fit space: REBUTTAL_FIT_ROT_STEP (degrees, default 10)
-    fit_kw = {"rot_step": int(os.environ.get("REBUTTAL_FIT_ROT_STEP", "10"))}
-    make = {"fit": lambda e, n, seed: fit_placement_space(e, n, seed=seed, **fit_kw),
+    # EXPERIMENT knob for the fit space: REBUTTAL_FIT_ROT_STEP (degrees, default data_loader.ROT_STEP = 3)
+    fit_kw = {"rot_step": int(os.environ.get("REBUTTAL_FIT_ROT_STEP", str(ROT_STEP)))}
+    make = {"fit": lambda e, n, seed: fit_placement_space(e, n, num_samples=SWEEP_SAMPLES, seed=seed, **fit_kw),
+            "grid_extended": lambda e, _n, seed: grid_extended_placement_space(e, grid_sides(grid), num_samples=SWEEP_SAMPLES, seed=seed),
             "grid": grid_placement_space, "boxes": box_reconstruction_space,
             "sweep": sweep_reconstruction_space}[BASELINE_SPACE]
     return true, make(emb, n, seed=seed)
@@ -953,7 +958,8 @@ if __name__ == "__main__":
                     help="also recompute the paper's random-sweep Table II eps for the baselines (slow)")
     ap.add_argument("--datasets", default=",".join(DATASETS), help="comma list (items 1b, 2, 4)")
     ap.add_argument("--dists", default=",".join(DISTS), help="comma list (items 1b, 2, 4)")
-    ap.add_argument("--baseline-space", choices=["fit", "grid", "boxes", "sweep"], default="fit",
+    ap.add_argument("--baseline-space", choices=["grid_extended", "grid", "fit", "boxes", "sweep"],
+                    default="grid_extended",
                     help="Even Less / Remin reconstruction space in items 2b and 4 (see the module docstring)")
     args = ap.parse_args()
     BASELINE_SPACE = args.baseline_space

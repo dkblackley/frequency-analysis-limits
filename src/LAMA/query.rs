@@ -778,6 +778,82 @@ impl<'a> QueryDistribution<'a> {
         (Vec::new(), sampler, weights, total_weight, mapping)
     }
 
+    /// Exact noiseless `flat` cumulative enclosing probabilities indexed solely by MBQ L1
+    /// semi-perimeter `d = sum_k (hi[k] - lo[k])` in `0..=largest_l1`, computed in O(1) RAM
+    /// without enumerating or storing `|Q|` `DomPair`s. Returns `(probs_by_l1, total_weight)`.
+    /// Matches `QueryDistribution::new(..., DistributionType::Flat)` identically because every
+    /// query with equal semi-perimeter is raised to the same cumulative enclosing weight `smx`.
+    pub fn compute_flat_probs_by_l1(low: &[Value], high: &[Value]) -> (Vec<f64>, f64) {
+        let dims = low.len();
+        let sizes: Vec<usize> = (0..dims).map(|d| (high[d] - low[d] + 1) as usize).collect();
+        let largest_l1: usize = sizes.iter().map(|&s| s.saturating_sub(1)).sum();
+
+        // Convolve per-axis counts of (interval length L, available boundary expansion flags).
+        let mut dist: FxHashMap<(usize, usize), u128> = FxHashMap::default();
+        dist.insert((0, 0), 1);
+
+        for (k, &s) in sizes.iter().enumerate() {
+            let mut axis_cnt: FxHashMap<(usize, usize), u128> = FxHashMap::default();
+            for a in 0..s {
+                let can_dec = usize::from(a > 0);
+                for b in a..s {
+                    let can_inc = usize::from(b + 1 < s) << 1;
+                    *axis_cnt.entry((b - a, can_dec | can_inc)).or_insert(0) += 1;
+                }
+            }
+            let shift = 2 * k;
+            let mut next: FxHashMap<(usize, usize), u128> = FxHashMap::default();
+            for (&(d0, f0), &c0) in &dist {
+                for (&(len, fl), &c1) in &axis_cnt {
+                    *next.entry((d0 + len, f0 | (fl << shift))).or_insert(0) += c0 * c1;
+                }
+            }
+            dist = next;
+        }
+
+        let mut by_d: Vec<FxHashMap<usize, u128>> = vec![FxHashMap::default(); largest_l1 + 1];
+        for ((d, fl), cnt) in dist {
+            *by_d[d].entry(fl).or_insert(0) += cnt;
+        }
+
+        let mut encl = vec![0.0f64; largest_l1 + 1];
+        let mut total_weight = 0.0f64;
+
+        for d in (0..=largest_l1).rev() {
+            let group = &by_d[d];
+            if group.is_empty() {
+                continue;
+            }
+            let mut c_vals: Vec<(f64, u128)> = Vec::with_capacity(group.len());
+            let mut smx = f64::NEG_INFINITY;
+            for (&fl, &cnt) in group {
+                let mut strict = 0.0f64;
+                let mut sub = fl;
+                while sub > 0 {
+                    let pc = sub.count_ones() as usize;
+                    if pc & 1 == 1 {
+                        strict += encl[d + pc];
+                    } else {
+                        strict -= encl[d + pc];
+                    }
+                    sub = (sub - 1) & fl;
+                }
+                let c = 1.0 + strict;
+                if c > smx {
+                    smx = c;
+                }
+                c_vals.push((c, cnt));
+            }
+            encl[d] = smx;
+            for (c, cnt) in c_vals {
+                total_weight += (1.0 + (smx - c)) * (cnt as f64);
+            }
+        }
+
+        let probs = encl.into_iter().map(|e| e / total_weight).collect();
+        (probs, total_weight)
+    }
+
     fn make_vec_to_prob_map(pairs: Vec<DomPair>, weights: Vec<f64>) -> FxHashMap<DomPair, f64> {
         //let mut vec_to_index = FxHashMap::default();
 
@@ -1096,6 +1172,56 @@ fn test_axis_weighted_gaussian_and_beta_break_all_3d_symmetries() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn compute_flat_probs_by_l1_matches_new_flat() {
+    let cases: &[(&[Value], &[Value])] = &[
+        (&[0, 0], &[4, 4]),       // 5x5
+        (&[0, 0], &[6, 4]),       // 7x5
+        (&[0, 0, 0], &[3, 3, 2]), // 4x4x3
+        (&[0, 0, 0], &[4, 3, 3]), // 5x4x4
+    ];
+    for &(low, high) in cases {
+        let dims = low.len();
+        let (probs_by_l1, fast_total) = QueryDistribution::compute_flat_probs_by_l1(low, high);
+        // Build a lightweight Searchable wrapper matching [low, high].
+        struct BoxDb {
+            low: Vec<Value>,
+            high: Vec<Value>,
+        }
+        impl crate::dataloader::Searchable for BoxDb {
+            fn get_dims(&self) -> Value { self.low.len() as Value }
+            fn get_name(&self) -> &str { "box" }
+            fn do_search(&self, _: &Record, _: &Record) -> Vec<Value> { Vec::new() }
+            fn get_dom_pair(&self) -> (Record, Record) { (self.low.clone(), self.high.clone()) }
+            fn decrypt_point(&self, v: &Value) -> Record { unflatten_nd(*v, &self.high, &self.low) }
+            fn decrypt_point_f64(&self, v: &Value) -> Vec<f64> {
+                unflatten_nd(*v, &self.high, &self.low).into_iter().map(|x| x as f64).collect()
+            }
+            fn get_universe(&self) -> Vec<Value> { Vec::new() }
+        }
+        let db: Box<dyn Searchable + Sync + 'static> = Box::new(BoxDb {
+            low: low.to_vec(),
+            high: high.to_vec(),
+        });
+        let qd = Selector::new("flat", &db).query_distribution;
+        let rel_tw = (fast_total - qd.total_weight).abs() / qd.total_weight.max(1.0);
+        assert!(
+            rel_tw < 1e-12,
+            "total_weight mismatch on {low:?}..{high:?}: fast={fast_total} vs new_flat={}",
+            qd.total_weight
+        );
+        let mut max_err = 0.0f64;
+        for (pair, &p_ref) in &qd.mbq_to_cumulative_prob {
+            let l1: usize = (0..dims).map(|k| (pair.1[k] - pair.0[k]) as usize).sum();
+            max_err = max_err.max((probs_by_l1[l1] - p_ref).abs());
+        }
+        assert!(
+            max_err < 1e-12,
+            "max prob mismatch on {low:?}..{high:?}: {max_err:.3e}"
+        );
     }
 }
 

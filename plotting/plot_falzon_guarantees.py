@@ -5,28 +5,30 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator, FuncFormatter
 
 from falzon import falzon_mse_distribution
-from globals_vars import FONT_SIZE, format_db_name, format_y_axis
+from globals_vars import (
+    FONT_SIZE_BIG_TITLE,
+    FONT_SIZE_BIG_LABEL,
+    FONT_SIZE_SUBTITLE,
+    FONT_SIZE_LABEL,
+    FONT_SIZE_TICK,
+    FIG_WIDTH as DEFAULT_FIG_WIDTH,
+    FALZON_PANEL_HEIGHT,
+    SAVE_PAD_INCHES,
+    compute_row_margins,
+    format_db_name,
+    format_y_axis,
+)
 from plot_falzon import load_lama_mses
 
 # ==========================================
 # LAYOUT (all in inches), separate from plot_falzon.py / plot_falzon_any.py
 # ==========================================
-PANEL_WIDTH = 10     # width of each individual histogram
-PANEL_HEIGHT = 5     # height of each individual histogram
-PAIR_GAP = 1.5       # gap between the LAMa and Falzon panels inside one group
-GROUP_GAP = 3.0      # gap between the "With Guarantees" and "Without Guarantees" groups
-ROW_GAP = 2.75        # vertical gap between dataset rows
-FIG_WIDTH = None     # width of the entire figure; if set, PANEL_WIDTH is ignored and the panels
-                     # are stretched/shrunk so the figure is exactly this wide
-
-LEFT_MARGIN = 5.6    # room for the dataset name, y-label and y ticks
-BOTTOM_MARGIN = 4.4  # room for the x ticks and MSE label
-TOP_MARGIN = 2.75    # room for the titles
-NAME_X = 2.275       # dataset name, from the left edge
-LABEL_Y = 0.4        # "# of Solutions", as a fraction of the panel height
-GROUP_TITLE_Y = 4.07 # "With / Without Guarantees", above the top of the top row
-HEADER_Y = 6.6       # big bold header, above the top of the top row
-XLABEL_Y = 2.5       # "Mean Squared Error (MSE)", below the bottom of the bottom row
+PANEL_WIDTH = 1.35              # width of each individual histogram (used only when FIG_WIDTH is None)
+PANEL_HEIGHT = FALZON_PANEL_HEIGHT  # height of each individual histogram
+PAIR_GAP = 0.12                 # gap between the LAMa and Falzon panels inside one group
+GROUP_GAP = 0.32                # gap between the "With Guarantees" and "Without Guarantees" groups
+ROW_GAP = 0.24                  # vertical gap between dataset rows
+FIG_WIDTH = DEFAULT_FIG_WIDTH   # fixed total figure width so font sizes match all other figures
 
 # (group title, with guarantees?) left to right
 GROUPS = [('With Guarantees', True), ('Without Guarantees', False)]
@@ -92,6 +94,14 @@ def plot_falzon_guarantees(paths, grid, dist, output_dir, colors, labels):
         local_max_mse = 1.0 if local_max_mse <= 0.0 else local_max_mse * 1.05
         return np.linspace(0.0, local_max_mse, 7)
 
+    m = compute_row_margins(
+        has_xlabel=True,
+        has_subtitles=True,
+        has_group_titles=True,
+        has_big_title=True,
+        right_in=0.06,
+    )
+
     n_rows = len(rows)
     n_groups = len(GROUPS)
     n_methods = len(PLOT_METHODS)
@@ -99,15 +109,16 @@ def plot_falzon_guarantees(paths, grid, dist, output_dir, colors, labels):
 
     if FIG_WIDTH is None:
         panel_width = PANEL_WIDTH
-        fig_width = LEFT_MARGIN + n_groups * n_methods * panel_width + gaps
+        fig_width = m['left'] + n_groups * n_methods * panel_width + gaps + m['right']
     else:
         fig_width = FIG_WIDTH
-        panel_width = (fig_width - LEFT_MARGIN - gaps) / (n_groups * n_methods)
+        panel_width = (fig_width - m['left'] - m['right'] - gaps) / (n_groups * n_methods)
         if panel_width <= 0:
             raise ValueError(f"FIG_WIDTH = {FIG_WIDTH} is too small for the margins and gaps")
 
-    fig_height = BOTTOM_MARGIN + n_rows * PANEL_HEIGHT + (n_rows - 1) * ROW_GAP + TOP_MARGIN
-    panels_top = (fig_height - TOP_MARGIN) / fig_height
+    fig_height = m['bottom'] + n_rows * PANEL_HEIGHT + (n_rows - 1) * ROW_GAP + m['top']
+    panels_top = (fig_height - m['top']) / fig_height
+    panels_mid_x = (m['left'] + (fig_width - m['left'] - m['right']) / 2) / fig_width
 
     fig = plt.figure(figsize=(fig_width, fig_height))
     fig.set_layout_engine(None)
@@ -115,7 +126,7 @@ def plot_falzon_guarantees(paths, grid, dist, output_dir, colors, labels):
     group_width = n_methods * panel_width + (n_methods - 1) * PAIR_GAP
 
     for row, (dataset, panels) in enumerate(rows):
-        row_bottom = BOTTOM_MARGIN + (n_rows - 1 - row) * (PANEL_HEIGHT + ROW_GAP)
+        row_bottom = m['bottom'] + (n_rows - 1 - row) * (PANEL_HEIGHT + ROW_GAP)
         is_top = row == 0
 
         # One y-limit per row, so panels with the same data always get the same y-axis
@@ -123,37 +134,38 @@ def plot_falzon_guarantees(paths, grid, dist, output_dir, colors, labels):
                            for group in panels for mses in group if mses])
 
         for g, (group_title, _) in enumerate(GROUPS):
-            group_x = LEFT_MARGIN + g * (group_width + GROUP_GAP)
+            group_x = m['left'] + g * (group_width + GROUP_GAP)
 
             if is_top:
-                fig.text((group_x + group_width / 2) / fig_width, panels_top + GROUP_TITLE_Y / fig_height,
-                         group_title, va='center', ha='center', fontsize=FONT_SIZE + 40)
+                fig.text((group_x + group_width / 2) / fig_width, panels_top + m['group_title_y'] / fig_height,
+                         group_title, va='center', ha='center', fontsize=FONT_SIZE_BIG_LABEL)
 
-            for m, method in enumerate(PLOT_METHODS):
-                x = group_x + m * (panel_width + PAIR_GAP)
+            for k, method in enumerate(PLOT_METHODS):
+                x = group_x + k * (panel_width + PAIR_GAP)
                 ax = fig.add_axes([x / fig_width, row_bottom / fig_height,
                                    panel_width / fig_width, PANEL_HEIGHT / fig_height])
-                mses = panels[g][m]
+                mses = panels[g][k]
 
                 if not mses:
                     ax.set_axis_off()
                     continue
 
                 c = colors.get(method, '#000000')
-                ax.hist(mses, bins=make_bins(mses), color=c, alpha=0.55, edgecolor=c, linewidth=2, rwidth=0.9)
+                ax.hist(mses, bins=make_bins(mses), color=c, alpha=0.55, edgecolor=c, linewidth=0.5, rwidth=0.9)
                 ax.set_ylim(0, y_max)
 
                 if is_top:
-                    ax.set_title(f'{labels.get(method, method)}', fontsize=FONT_SIZE + 40)
+                    ax.set_title(f'{labels.get(method, method)}', fontsize=FONT_SIZE_SUBTITLE, pad=3)
 
-                if g == 0 and m == 0:
-                    ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE - 5, y=LABEL_Y+0.1)
+                is_leftmost = (g == 0 and k == 0)
+                if is_leftmost:
+                    ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE_LABEL)
 
-                ax.tick_params(axis='x', labelsize=FONT_SIZE + 10)
-                ax.tick_params(axis='y', labelsize=FONT_SIZE + 5)
+                ax.tick_params(axis='x', labelsize=FONT_SIZE_TICK)
+                ax.tick_params(axis='y', labelsize=FONT_SIZE_TICK, labelleft=is_leftmost)
 
                 ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
-                ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+                ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
 
                 ax.yaxis.set_major_formatter(FuncFormatter(format_y_axis))
                 ax.xaxis.set_major_formatter(FuncFormatter(format_y_axis))
@@ -161,18 +173,18 @@ def plot_falzon_guarantees(paths, grid, dist, output_dir, colors, labels):
                 ax.grid(axis='y', linestyle='--', alpha=0.7)
 
         # Rotated dataset name for this row
-        fig.text(NAME_X / fig_width, (row_bottom + PANEL_HEIGHT / 2) / fig_height, format_db_name(dataset),
-                 va='center', ha='center', rotation='vertical', fontsize=FONT_SIZE + 0, fontweight='bold')
+        fig.text(m['name_x'] / fig_width, (row_bottom + PANEL_HEIGHT / 2) / fig_height, format_db_name(dataset),
+                 va='center', ha='center', rotation='vertical', fontsize=FONT_SIZE_BIG_LABEL, fontweight='bold')
 
-    # One giant x-axis label under the bottom row
-    fig.text((LEFT_MARGIN + fig_width) / 2 / fig_width, (BOTTOM_MARGIN - XLABEL_Y) / fig_height,
-             'Mean Squared Error (MSE)', va='center', ha='center', fontsize=FONT_SIZE + 50)
+    # Single shared x-axis label under the bottom row
+    fig.text(panels_mid_x, m['xlabel_y'] / fig_height,
+             'Mean Squared Error (MSE)', va='center', ha='center', fontsize=FONT_SIZE_BIG_LABEL)
 
     # Big bold header over the top row
-    fig.text((LEFT_MARGIN + fig_width) / 2 / fig_width, panels_top + HEADER_Y / fig_height,
+    fig.text(panels_mid_x, panels_top + m['big_title_y'] / fig_height,
              f"{labels['limits']} vs Falzon ({dist.capitalize()} Dist.)", va='center', ha='center',
-             fontsize=FONT_SIZE + 60, fontweight='bold')
+             fontsize=FONT_SIZE_BIG_TITLE, fontweight='bold')
 
     filename = f'falzon_guarantees_{dist}.pdf'
-    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
+    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight', pad_inches=SAVE_PAD_INCHES)
     plt.close(fig)

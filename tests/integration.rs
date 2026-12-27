@@ -1238,4 +1238,214 @@ fn perfect_max_solutions_caps_fairly() {
     }
 }
 
+/// `FlatDirectOracle` + `solve_flat_partition` must enumerate the exact same set of databases as
+/// materialized tables on 2D (unpadded and padded) and 3D (unpadded and padded) `flat` runs, and
+/// `--max-solutions` must stay exact when `cap >= total` and fairly cap distinct valid DBs across
+/// Pass 1 and Pass 2+ when `cap < total`.
+#[test]
+fn perfect_flat_direct_oracle_matches_tables_2d_and_3d() {
+    use frequency_analysis_limits::dataloader::three_d::{Point3D, ThreeDMap};
+    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+
+    // Build a small 2D padded map (4x4 core + pad 2 -> 8x8) and a small 3D padded map (3x3x2 core + pad 2 -> 7x7x6).
+    let raw_2d: Vec<Location> = vec![
+        Location { longitude: 0.0, latitude: 0.0 },
+        Location { longitude: 1.0, latitude: 0.0 },
+        Location { longitude: 0.0, latitude: 1.0 },
+        Location { longitude: 1.0, latitude: 1.0 },
+        Location { longitude: 2.0, latitude: 0.0 },
+        Location { longitude: 3.0, latitude: 2.0 },
+        Location { longitude: 1.0, latitude: 3.0 },
+        Location { longitude: 3.0, latitude: 3.0 },
+    ];
+    let raw_3d: Vec<Point3D> = vec![
+        Point3D { x: 0.0, y: 0.0, z: 0.0 },
+        Point3D { x: 1.0, y: 0.0, z: 0.0 },
+        Point3D { x: 0.0, y: 1.0, z: 0.0 },
+        Point3D { x: 0.0, y: 0.0, z: 1.0 },
+        Point3D { x: 1.0, y: 1.0, z: 0.0 },
+        Point3D { x: 2.0, y: 0.0, z: 1.0 },
+        Point3D { x: 0.0, y: 2.0, z: 1.0 },
+        Point3D { x: 2.0, y: 2.0, z: 1.0 },
+        Point3D { x: 1.0, y: 2.0, z: 0.0 },
+    ];
+
+    let dbs: Vec<(&str, Box<dyn Searchable + Sync>)> = vec![
+        ("2d_6x6", Box::new(testDB::new(2, 6, 35))),
+        ("2d_7x7", Box::new(testDB::new(2, 7, 30))),
+        ("2d_pad2", Box::new(TwoDMap::new_unscaled(raw_2d, "toy2d", (2, 2), (2, 2)).unwrap())),
+        ("3d_4x4x4", Box::new(testDB::new(3, 4, 25))),
+        (
+            "3d_pad2",
+            Box::new(ThreeDMap::new_unscaled_padded(raw_3d, "toy3d", (2, 2), (2, 2), (2, 2)).unwrap()),
+        ),
+    ];
+
+    for (label, loaded_db) in dbs {
+        let selector = Selector::new("flat", &loaded_db);
+        let exact = perfect_run(&loaded_db, &selector, 0.0, 2, false);
+
+        let (low_pair, high_pair) = loaded_db.get_dom_pair();
+        let universe = loaded_db.get_universe();
+        let largest_enc_val = flatten_nd(&high_pair, &high_pair, &low_pair);
+        let coords: Vec<Record> = (0..=largest_enc_val)
+            .map(|v| unflatten_nd(v, &high_pair, &low_pair))
+            .collect();
+        let (probs_by_l1, _) = QueryDistribution::compute_flat_probs_by_l1(&low_pair, &high_pair);
+        let l1_prob = |vals: &[i64]| -> f64 {
+            let dims = low_pair.len();
+            let first = &coords[vals[0] as usize];
+            let mut l1 = 0usize;
+            for d in 0..dims {
+                let mut lo = first[d];
+                let mut hi = lo;
+                for &v in &vals[1..] {
+                    let c = coords[v as usize][d];
+                    if c < lo { lo = c; }
+                    if c > hi { hi = c; }
+                }
+                l1 += (hi - lo) as usize;
+            }
+            probs_by_l1[l1]
+        };
+        let validate = |enc: &[i64], pt: &[i64]| -> (bool, f64) {
+            let err = (l1_prob(enc) - l1_prob(pt)).abs();
+            (err <= 1e-9, err)
+        };
+
+        let run_flat = |cap: Option<usize>| -> Vec<Vec<(i64, i64)>> {
+            let mut translator = Translator::new(largest_enc_val, universe.clone(), &2, true);
+            translator.set_lazy_pairs(true);
+            translator.set_max_solutions(cap);
+            translator.process_t1(&universe, &validate);
+            translator.process_t2_direct_flat(
+                &low_pair,
+                &high_pair,
+                &coords,
+                &probs_by_l1,
+                1e-9,
+                &validate,
+            );
+            let responses = translator.take_final_databases().expect("final_databases missing");
+            let num_dbs = responses.values().next().map_or(0, Vec::len);
+            let mut dbs: Vec<Vec<(i64, i64)>> = (0..num_dbs)
+                .map(|d| {
+                    let mut db: Vec<(i64, i64)> = responses.iter().map(|(enc, vals)| (*enc, vals[d])).collect();
+                    db.sort();
+                    db
+                })
+                .collect();
+            dbs.sort();
+            dbs
+        };
+
+        let fast_dbs = run_flat(None);
+        assert_eq!(
+            exact.databases, fast_dbs,
+            "FlatDirectOracle differs from materialized tables on {label}"
+        );
+        info!("{label}: exact match ({} DBs)", fast_dbs.len());
+
+        if label == "3d_pad2" {
+            let total = fast_dbs.len();
+            assert!(total >= 20, "expected >= 20 solutions on 3d_pad2, got {total}");
+            let uncapped = run_flat(Some(total + 50));
+            assert_eq!(uncapped, exact.databases, "3d_pad2 cap >= total must stay exact");
+            let cap = total / 2;
+            let capped = run_flat(Some(cap));
+            assert_eq!(capped.len(), cap, "3d_pad2 cap={cap} must return {cap} DBs");
+            let exact_set: std::collections::HashSet<_> = exact.databases.iter().collect();
+            let unique_set: std::collections::HashSet<_> = capped.iter().collect();
+            assert_eq!(unique_set.len(), cap, "3d_pad2 capped DBs must be distinct");
+            for db in &capped {
+                assert!(exact_set.contains(db), "3d_pad2 capped DB not in exact set");
+            }
+            info!("3d_pad2 --max-solutions {cap}/{total}: exact distinct subset verified");
+        }
+    }
+}
+
+/// Ignored benchmark: exact uncapped `flat` solve on real `databases/16x16x14/nh/nh.json` with
+/// padding 10 (`36x36x34`, 263.9M queries) without writing the ~106 GB JSON output.
+#[test]
+#[ignore]
+fn bench_nh_pad10_flat_exact() {
+    use frequency_analysis_limits::dataloader::three_d::ThreeDMap;
+    use std::time::Instant;
+
+    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+    let t0 = Instant::now();
+    let locs = ThreeDMap::load_array_locations_from_file("databases/16x16x14/nh/nh.json").unwrap();
+    let loaded_db: Box<dyn Searchable + Sync> =
+        Box::new(ThreeDMap::new_unscaled_padded(locs, "nh", (10, 10), (10, 10), (10, 10)).unwrap());
+    let (low_pair, high_pair) = loaded_db.get_dom_pair();
+    assert_eq!((low_pair.as_slice(), high_pair.as_slice()), (&[0, 0, 0][..], &[35, 35, 33][..]));
+    let universe = loaded_db.get_universe();
+    assert_eq!(universe.len(), 1349);
+    let largest_enc_val = flatten_nd(&high_pair, &high_pair, &low_pair);
+    let coords: Vec<Record> = (0..=largest_enc_val)
+        .map(|v| unflatten_nd(v, &high_pair, &low_pair))
+        .collect();
+
+    let (probs_by_l1, total_weight) = QueryDistribution::compute_flat_probs_by_l1(&low_pair, &high_pair);
+    println!("compute_flat_probs_by_l1: {:.4}s, len={}, total_weight={total_weight:.6e}", t0.elapsed().as_secs_f64(), probs_by_l1.len());
+
+    let l1_prob = |vals: &[i64]| -> f64 {
+        let first = &coords[vals[0] as usize];
+        let mut l1 = 0usize;
+        for d in 0..3 {
+            let mut lo = first[d];
+            let mut hi = lo;
+            for &v in &vals[1..] {
+                let c = coords[v as usize][d];
+                if c < lo { lo = c; }
+                if c > hi { hi = c; }
+            }
+            l1 += (hi - lo) as usize;
+        }
+        probs_by_l1[l1]
+    };
+    let validate = |enc: &[i64], pt: &[i64]| -> (bool, f64) {
+        let err = (l1_prob(enc) - l1_prob(pt)).abs();
+        (err <= 1e-6, err)
+    };
+
+    let t1 = Instant::now();
+    let mut translator = Translator::new(largest_enc_val, universe.clone(), &2, true);
+    translator.set_lazy_pairs(true);
+    translator.process_t1(&universe, &validate);
+    println!("process_t1: {:.3}s", t1.elapsed().as_secs_f64());
+
+    let t2 = Instant::now();
+    translator.process_t2_direct_flat(
+        &low_pair,
+        &high_pair,
+        &coords,
+        &probs_by_l1,
+        1e-6,
+        &validate,
+    );
+    let solve_secs = t2.elapsed().as_secs_f64();
+    let sols = translator.last_solutions.as_ref().expect("last_solutions missing");
+    let num_dbs = sols.len();
+    let enc_of_var: Vec<i64> = {
+        let mut v = vec![0i64; universe.len()];
+        for &(idx, enc) in translator.var_index_map.values() {
+            v[idx as usize] = enc;
+        }
+        v
+    };
+    let true_db_in_output = sols.iter().any(|s| s == &enc_of_var);
+    let vm_hwm = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(str::to_string))
+        .unwrap_or_default();
+    println!(
+        "process_t2_direct_flat: {solve_secs:.2}s, total={:.2}s, num_dbs={num_dbs}, true_db_in_output={true_db_in_output}, {vm_hwm}",
+        t0.elapsed().as_secs_f64()
+    );
+    assert_eq!(num_dbs, 441_840, "expected exact 441,840 DBs, got {num_dbs}");
+    assert!(true_db_in_output, "true DB missing from output");
+}
+
 

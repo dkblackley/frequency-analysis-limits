@@ -5,44 +5,47 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator, FuncFormatter
 
 from falzon import falzon_mse_distribution
-from globals_vars import FONT_SIZE, format_db_name, format_y_axis
+from globals_vars import (
+    FONT_SIZE_BIG_TITLE,
+    FONT_SIZE_BIG_LABEL,
+    FONT_SIZE_SUBTITLE,
+    FONT_SIZE_LABEL,
+    FONT_SIZE_TICK,
+    FIG_WIDTH as DEFAULT_FIG_WIDTH,
+    FALZON_PANEL_HEIGHT,
+    SAVE_PAD_INCHES,
+    XLABEL_DATASET,
+    SUPERTITLE_DATASET,
+    SUBTITLE_DATASET,
+    should_show,
+    compute_row_margins,
+    format_db_name,
+    format_y_axis,
+)
 from plot_falzon import load_lama_mses
 
 # ==========================================
 # LAYOUT (all in inches), separate from plot_falzon.py
 # ==========================================
-PANEL_WIDTH = 10     # width of each individual histogram
-PANEL_HEIGHT = 5     # height of each individual histogram
-PANEL_GAP = 1.5      # gap between the LAMa panels (Gaussian -> Beta -> Uniform)
-FALZON_GAP = 2.5     # gap between the last LAMa panel and the Falzon (Any Dist.) panel
-FIG_WIDTH = None     # width of the entire row; if set, PANEL_WIDTH is ignored and the panels
-                     # are stretched/shrunk so the row is exactly this wide
-
-LEFT_MARGIN = 5.6    # room for the dataset name, y-label and y ticks
-BOTTOM_MARGIN = 4.4  # room for the x ticks and MSE label
-TOP_MARGIN = 2.75    # room for the method titles
-NAME_X = 2.275       # dataset name, from the left edge
-NAME_Y = 0.5         # dataset name, as a fraction of the figure height
-LABEL_Y = 0.4        # "# of Solutions", as a fraction of the panel height
-HEADER_LABEL_Y = 0.55  # "# of Solutions" on the header (Spitz) row, which has no long dataset
-                       # name below it, so the label is raised to stay inside the saved area
-DIST_TITLE_Y = 4.07  # distribution titles, above the top of the panels
-HEADER_Y = 6.6       # "LAMa vs Falzon et al.", above the top of the panels
-XLABEL_Y = 2.5       # "Mean Squared Error (MSE)", below the bottom of the panels
-XLABEL_EVERY_ROW = False  # True: every dataset gets the big x-axis label
-                          # False: only the row called with show_xlabel=True (the bottom row)
+PANEL_WIDTH = 1.35              # width of each individual histogram (used only when FIG_WIDTH is None)
+PANEL_HEIGHT = FALZON_PANEL_HEIGHT  # height of each individual histogram
+PANEL_GAP = 0.10                # gap between the LAMa panels (Gaussian -> Beta -> Uniform)
+FALZON_GAP = 0.22               # gap between the last LAMa panel and the Falzon (Any Dist.) panel
+FIG_WIDTH = DEFAULT_FIG_WIDTH   # fixed total row width so font sizes match all other figures
+XLABEL_EVERY_ROW = False        # True: every dataset gets the big x-axis label
+                                # False: only the row called with show_xlabel=True (the bottom row)
 
 
-def plot_falzon_any_histograms(paths, grid, dataset, output_dir, colors, labels, show_header=False,
-                               show_xlabel=False):
+def plot_falzon_any_histograms(paths, grid, dataset, output_dir, colors, labels, show_header=None,
+                               show_xlabel=None, show_supertitle=None, show_subtitles=None):
     """
     One row of MSE-by-all-reconstructions histograms: LAMa under each distribution, then a
     single Falzon et al. (CCS 2020) panel. Falzon et al.'s output E(D) does not depend on the
     query distribution (see falzon.py), so it gets one "Any Dist." column.
 
     paths:       {dist: (hist_json_path, recon_json_path)}, in left-to-right order.
-    show_header: draw the method/distribution titles and super header (the top row).
-    show_xlabel: draw the big x-axis label (the bottom row), see XLABEL_EVERY_ROW.
+    show_header: optional override for both supertitle and subtitles; None = use globals_vars filters.
+    show_xlabel: optional override for the big x-axis label; None = use XLABEL_DATASET from globals_vars.py.
     """
     # (column title, method, MSEs)
     columns = []
@@ -76,35 +79,49 @@ def plot_falzon_any_histograms(paths, grid, dataset, output_dir, colors, labels,
     # One y-limit for the whole row, so panels with the same data always get the same y-axis
     y_max = max([8] + [np.histogram(mses, bins=make_bins(mses))[0].max() for _, _, mses in columns if mses])
 
+    show_super = should_show(SUPERTITLE_DATASET, dataset, show_supertitle if show_supertitle is not None else show_header)
+    show_sub = should_show(SUBTITLE_DATASET, dataset, show_subtitles if show_subtitles is not None else show_header)
+
+    has_xlabel = XLABEL_EVERY_ROW or should_show(XLABEL_DATASET, dataset, show_xlabel)
+    m = compute_row_margins(
+        has_xlabel=has_xlabel,
+        has_subtitles=show_sub,
+        has_group_titles=show_sub,
+        has_big_title=show_super,
+        right_in=0.06,
+    )
+
     n_cols = len(columns)
     gaps = (n_cols - 2) * PANEL_GAP + FALZON_GAP
 
     if FIG_WIDTH is None:
         panel_width = PANEL_WIDTH
-        fig_width = LEFT_MARGIN + n_cols * panel_width + gaps
+        fig_width = m['left'] + n_cols * panel_width + gaps + m['right']
     else:
         fig_width = FIG_WIDTH
-        panel_width = (fig_width - LEFT_MARGIN - gaps) / n_cols
+        panel_width = (fig_width - m['left'] - m['right'] - gaps) / n_cols
         if panel_width <= 0:
             raise ValueError(f"FIG_WIDTH = {FIG_WIDTH} is too small for the margins and gaps")
 
-    fig_height = BOTTOM_MARGIN + PANEL_HEIGHT + TOP_MARGIN
-    panels_top = (BOTTOM_MARGIN + PANEL_HEIGHT) / fig_height
+    fig_height = m['bottom'] + PANEL_HEIGHT + m['top']
+    panels_top = (m['bottom'] + PANEL_HEIGHT) / fig_height
+    panels_mid_y = (m['bottom'] + PANEL_HEIGHT / 2) / fig_height
+    panels_mid_x = (m['left'] + (fig_width - m['left'] - m['right']) / 2) / fig_width
 
     fig = plt.figure(figsize=(fig_width, fig_height))
     fig.set_layout_engine(None)
 
-    x = LEFT_MARGIN
+    x = m['left']
     for i, (title, method, mses) in enumerate(columns):
         if i == n_cols - 1:
             x += FALZON_GAP - PANEL_GAP
 
-        ax = fig.add_axes([x / fig_width, BOTTOM_MARGIN / fig_height,
+        ax = fig.add_axes([x / fig_width, m['bottom'] / fig_height,
                            panel_width / fig_width, PANEL_HEIGHT / fig_height])
 
-        if show_header:
-            fig.text((x + panel_width / 2) / fig_width, panels_top + DIST_TITLE_Y / fig_height,
-                     title, va='center', ha='center', fontsize=FONT_SIZE + 40)
+        if show_sub:
+            fig.text((x + panel_width / 2) / fig_width, panels_top + m['group_title_y'] / fig_height,
+                     title, va='center', ha='center', fontsize=FONT_SIZE_BIG_LABEL, fontweight='bold')
 
         x += panel_width + PANEL_GAP
 
@@ -113,41 +130,40 @@ def plot_falzon_any_histograms(paths, grid, dataset, output_dir, colors, labels,
             continue
 
         c = colors.get(method, '#000000')
-        ax.hist(mses, bins=make_bins(mses), color=c, alpha=0.55, edgecolor=c, linewidth=2, rwidth=0.9)
+        ax.hist(mses, bins=make_bins(mses), color=c, alpha=0.55, edgecolor=c, linewidth=0.5, rwidth=0.9)
         ax.set_ylim(0, y_max)
 
-        if show_header:
-            ax.set_title(f'{labels.get(method, method)}', fontsize=FONT_SIZE + 40)
+        if show_sub:
+            ax.set_title(f'{labels.get(method, method)}', fontsize=FONT_SIZE_SUBTITLE, pad=3)
 
         if i == 0:
-            ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE + 0,
-                              y=HEADER_LABEL_Y if show_header else LABEL_Y)
+            ax.set_ylabel('# of Solutions', fontsize=FONT_SIZE_LABEL)
 
-        ax.tick_params(axis='x', labelsize=FONT_SIZE - 10)
-        ax.tick_params(axis='y', labelsize=FONT_SIZE - 10)
+        ax.tick_params(axis='x', labelsize=FONT_SIZE_TICK)
+        ax.tick_params(axis='y', labelsize=FONT_SIZE_TICK, labelleft=(i == 0))
 
         ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=True))
 
         ax.yaxis.set_major_formatter(FuncFormatter(format_y_axis))
         ax.xaxis.set_major_formatter(FuncFormatter(format_y_axis))
 
         ax.grid(axis='y', linestyle='--', alpha=0.7)
 
-    # Massive Rotated Super Title
-    fig.text(NAME_X / fig_width, NAME_Y, format_db_name(dataset), va='center', ha='center',
-             rotation='vertical', fontsize=FONT_SIZE + 20, fontweight='bold')
+    # Rotated dataset label on the left
+    fig.text(m['name_x'] / fig_width, panels_mid_y, format_db_name(dataset), va='center', ha='center',
+             rotation='vertical', fontsize=FONT_SIZE_BIG_LABEL, fontweight='bold')
 
-    # One giant x-axis label under the whole row
-    if show_xlabel or XLABEL_EVERY_ROW:
-        fig.text((LEFT_MARGIN + fig_width) / 2 / fig_width, (BOTTOM_MARGIN - XLABEL_Y) / fig_height,
-                 'Mean Squared Error (MSE)', va='center', ha='center', fontsize=FONT_SIZE + 50)
+    # Single shared x-axis label under the whole row
+    if has_xlabel:
+        fig.text(panels_mid_x, m['xlabel_y'] / fig_height,
+                 'Mean Squared Error (MSE)', va='center', ha='center', fontsize=FONT_SIZE_BIG_LABEL)
 
-    if show_header:
-        fig.text((LEFT_MARGIN + fig_width) / 2 / fig_width, panels_top + HEADER_Y / fig_height,
+    if show_super:
+        fig.text(panels_mid_x, panels_top + m['big_title_y'] / fig_height,
                  f"{labels['limits']} vs Falzon et al.", va='center', ha='center',
-                 fontsize=FONT_SIZE + 60, fontweight='bold')
+                 fontsize=FONT_SIZE_BIG_TITLE, fontweight='bold')
 
     filename = f'falzon_any_histogram_{dataset}.pdf'
-    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight')
+    plt.savefig(os.path.join(output_dir, filename), format='pdf', bbox_inches='tight', pad_inches=SAVE_PAD_INCHES)
     plt.close(fig)

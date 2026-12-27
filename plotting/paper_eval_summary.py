@@ -87,7 +87,7 @@ def hull_stats(A, true):
             mids[i] = (v[a] + v[b]) / 2
         else:
             mids[i] = v[0]
-        balls[i] = min_enclosing_ball(v)[0] if true.shape[1] == 2 else np.nan
+        balls[i] = min_enclosing_ball(v)[0]
     dims = true.shape[1]
     out = {}
     for key, pts in (("cent", cents), ("diam", mids), ("ball", balls)):

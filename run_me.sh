@@ -30,8 +30,10 @@
 #                                     # perfect setting (p = 1.0, --lazy-pairs, single run straight into
 #                                     # <grid>/, no LNS / no _run1..4); MAX_SOLUTIONS caps huge spaces
 #                                     # (spitz flat) fairly across roots while rigid datasets stay exact
-#                                     # flat-distribution configs always use GRID_FLAT (default 50x50_pad10),
-#                                     # every other config GRID_2D (default 50x50)
+#                                     # flat-distribution configs always use GRID_FLAT (default 50x50_pad10)
+#                                     # for 2D datasets and GRID_NH_FLAT (default 16x16x14_pad10) for nh,
+#                                     # which is included automatically for flat when no datasets are given;
+#                                     # every other config uses GRID_2D (default 50x50) / 16x16x14
 #
 # Perfect noise configs (NOISE_PROBS=1) use the PERFECT pipeline (--query-percent 1.0 --dist-noise <tv>): every database within
 # eps is enumerated, with no cap. They run with --lazy-pairs: the t = 2 pair tables OOMed at 64 GB in
@@ -95,8 +97,11 @@ set -uo pipefail
 
 # ---------------------------------------------------------------- sweep definition
 GRID_2D="${GRID_2D:-50x50}"
-# flat-distribution configs (the exact p = 1 flat runs) stay on the padded grid
+# flat-distribution configs (the exact p = 1 flat runs) stay on the padded grids
 GRID_FLAT="${GRID_FLAT:-50x50_pad10}"
+GRID_NH_FLAT="${GRID_NH_FLAT:-16x16x14_pad10}"
+NH_FLAT_MEM_GB="${NH_FLAT_MEM_GB:-32}"
+NH_FLAT_TIME_H="${NH_FLAT_TIME_H:-4}"
 # --padding of a 2D grid dir: PADDING_2D if set (GRID_2D only), else the _pad<k> suffix, else 0
 grid_padding() {
     local g=${1%_run*}
@@ -181,8 +186,11 @@ rust_float() { awk -v x="$1" 'BEGIN { printf "%g", x + 0 }'; }
 # config line: key name dir dim dist prob default_mem_gb default_time_h cpus noise
 # (noise 0 = no noise; 2D sweep with RUNS > 1: one line per run, dir <grid>_run<k>, key ..._run<k>)
 configs() {
-    local names=("$@") n d p k z g
-    [[ ${#names[@]} -eq 0 ]] && names=("${NAMES_2D[@]}")
+    local names=("$@") default_names=0 n d p k z g run_names
+    if [[ ${#names[@]} -eq 0 ]]; then
+        names=("${NAMES_2D[@]}")
+        default_names=1
+    fi
     if (( ${#HIGHDIM_ONLY_ARR[@]} > 0 )); then
         highdim_configs | while read -r line; do
             for k in "${HIGHDIM_ONLY_ARR[@]}"; do [[ "$line" == "$k"* ]] && { echo "$line"; break; }; done
@@ -212,8 +220,30 @@ configs() {
         done
         [[ "$NOISE" == only ]] && return
     fi
-    for n in "${names[@]}"; do
-        for d in "${DISTS_ARR[@]}"; do
+    for d in "${DISTS_ARR[@]}"; do
+        run_names=("${names[@]}")
+        if (( default_names )) && [[ "$d" == flat ]]; then
+            run_names+=(nh)
+        fi
+        for n in "${run_names[@]}"; do
+            if [[ "$n" == nh ]]; then
+                g=16x16x14; [[ "$d" == flat ]] && g=$GRID_NH_FLAT
+                for p in "${PROBS_ARR[@]}"; do
+                    p=$(rust_float "$p")
+                    if [[ "$p" == 1 ]]; then
+                        if [[ "$d" == flat ]]; then
+                            echo "nh_${d}_p1@${g} nh ${g} 3 $d 1 $NH_FLAT_MEM_GB $NH_FLAT_TIME_H $PERFECT_CPUS 0"
+                        else
+                            echo "nh_${d}_p1@${g} nh ${g} 3 $d 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
+                        fi
+                    elif awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
+                        echo "nh_${d}_p${p}@${g} nh ${g} 3 $d $p 48 4 $CPUS_HIGHDIM 0"
+                    else
+                        echo "nh_${d}_p${p}@${g} nh ${g} 3 $d $p 64 4 $CPUS_HIGHDIM 0"
+                    fi
+                done
+                continue
+            fi
             g=$GRID_2D; [[ "$d" == flat ]] && g=$GRID_FLAT
             for p in "${PROBS_ARR[@]}"; do
                 p=$(rust_float "$p")
@@ -234,11 +264,13 @@ configs() {
     [[ "${HIGHDIM:-0}" == 1 ]] && highdim_configs
 }
 
-# high-dim config lines (nh 16x16x14, grid 2D..6D) for every HIGHDIM_DISTS x HIGHDIM_PROBS
+# high-dim config lines (nh 16x16x14 / GRID_NH_FLAT, grid 2D..6D) for every HIGHDIM_DISTS x HIGHDIM_PROBS
 highdim_configs() {
-    local p hd
+    local p hd np nhg
     for hd in "${HIGHDIM_DISTS_ARR[@]}"; do
+        nhg=16x16x14; [[ "$hd" == flat ]] && nhg=$GRID_NH_FLAT
         for p in "${HIGHDIM_PROBS_ARR[@]}"; do
+            np=$(rust_float "$p")
             # Measured backbone sizes (Bernstein k=8 + chunked OR-Tools presolve):
             #   nh (3D, n=1349): 48G (p >= 2%) / 64G (p < 2%) / 4h / 8cpu (normal)
             #   grid2d (n=11): tiny -> 8G / 0.5h / 8cpu (normal)
@@ -246,10 +278,16 @@ highdim_configs() {
             #   grid4d (n=443): 5% -> 48G/2h/8cpu; 2% -> 64G/4h/8cpu; 1% -> 96G/6h/8cpu (all normal!)
             #   grid5d (n=2679): 5%/2% -> 128G/12h/8cpu; 1% -> 160G/16h/8cpu (all normal!)
             #   grid6d (n=16308): base drops ~218 GB after freeing query HashMaps in mod.rs -> 512G/48h/8cpu (bigmem)
-            if awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
-                echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 48 4 $CPUS_HIGHDIM 0"
+            if [[ "$np" == 1 ]]; then
+                if [[ "$hd" == flat ]]; then
+                    echo "nh_${hd}_p1@${nhg} nh ${nhg} 3 $hd 1 $NH_FLAT_MEM_GB $NH_FLAT_TIME_H $PERFECT_CPUS 0"
+                else
+                    echo "nh_${hd}_p1@${nhg} nh ${nhg} 3 $hd 1 $PERFECT_MEM_GB $PERFECT_TIME_H $PERFECT_CPUS 0"
+                fi
+            elif awk -v x="$p" 'BEGIN { exit !(x + 0 >= 0.02) }'; then
+                echo "nh_${hd}_p${p}@${nhg} nh ${nhg} 3 $hd $p 48 4 $CPUS_HIGHDIM 0"
             else
-                echo "nh_${hd}_p${p}@16x16x14 nh 16x16x14 3 $hd $p 64 4 $CPUS_HIGHDIM 0"
+                echo "nh_${hd}_p${p}@${nhg} nh ${nhg} 3 $hd $p 64 4 $CPUS_HIGHDIM 0"
             fi
             local dim dir
             for dim in 2 3 4 5 6; do
@@ -605,8 +643,8 @@ main() {
         fi
         local outs=$OUTPUTS
         [[ -n "$bkey" ]] && outs=$(( (OUTPUTS + RUNS - 1) / RUNS ))
-        local pad=0
-        [[ "$dim" == 2 ]] && pad=$(grid_padding "$dir")
+        local pad
+        pad=$(grid_padding "$dir")
         local args
         if (( is_perfect )); then
             # perfect setting (noiseless or noisy): all queries, exact frequencies, no LNS

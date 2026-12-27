@@ -214,11 +214,445 @@ impl DirectPairOracle {
     }
 }
 
+/// Exact noiseless `flat`-distribution oracle with zero `DomPair` or bitset allocation.
+/// Because every MBQ's cumulative enclosing probability depends solely on its L1 semi-perimeter
+/// `d = sum_k |a_k - b_k|`, each pair constraint reduces to an allowed L1 distance interval
+/// `[d_min, d_max]` (exact when `probs_by_l1` is non-increasing, otherwise verified against
+/// `probs_by_l1` directly). Fits in a few MB even on `36x36x34` (263.9M queries).
+pub struct FlatDirectOracle {
+    pub n: usize,
+    pub dims: usize,
+    pub sizes: Vec<usize>,
+    /// Row-major strides matching `flatten_nd` (`flat_strides[dims - 1] == 1`).
+    pub flat_strides: Vec<i32>,
+    /// 0-based flat coordinates: `coords[val * dims + d]`.
+    pub coords: Vec<i32>,
+    /// Triangular array of allowed L1 distance ranges `[d_min, d_max]` for `(i, j)` (`i < j`).
+    /// `(u16::MAX, u16::MAX)` = unconstrained.
+    pub allowed_l1_range: Vec<(u16, u16)>,
+    pub probs_by_l1: Vec<f64>,
+    pub obs_probs: Vec<f64>,
+    pub active_eps: f64,
+    pub is_monotone: bool,
+}
+
+impl std::fmt::Debug for FlatDirectOracle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FlatDirectOracle {{ n: {}, dims: {}, sizes: {:?}, pairs: {}, eps: {}, monotone: {} }}",
+            self.n,
+            self.dims,
+            self.sizes,
+            self.allowed_l1_range.len(),
+            self.active_eps,
+            self.is_monotone
+        )
+    }
+}
+
+impl FlatDirectOracle {
+    pub fn build(
+        enc_of_var: &[i64],
+        cands: &[Vec<i64>],
+        low: &[Value],
+        high: &[Value],
+        value_coords: &[Vec<Value>],
+        probs_by_l1: &[f64],
+        active_eps: f64,
+    ) -> (Self, Vec<Vec<i64>>) {
+        let n = enc_of_var.len();
+        let dims = low.len();
+        let sizes: Vec<usize> = (0..dims).map(|d| (high[d] - low[d] + 1) as usize).collect();
+        let mut flat_strides = vec![1i32; dims];
+        for d in (0..dims.saturating_sub(1)).rev() {
+            flat_strides[d] = flat_strides[d + 1] * sizes[d + 1] as i32;
+        }
+        let max_possible_l1 = probs_by_l1.len().saturating_sub(1);
+        assert!(
+            max_possible_l1 < u16::MAX as usize,
+            "FlatDirectOracle max L1 {max_possible_l1} exceeds u16::MAX - 1"
+        );
+
+        let mut coords = Vec::with_capacity(value_coords.len() * dims);
+        for pt in value_coords {
+            for d in 0..dims {
+                coords.push((pt[d] - low[d]) as i32);
+            }
+        }
+
+        let is_monotone = probs_by_l1.windows(2).all(|w| w[0] >= w[1]);
+        let num_pairs = n * n.saturating_sub(1) / 2;
+        let mut allowed_l1_range = vec![(u16::MAX, u16::MAX); num_pairs];
+        let mut obs_probs = vec![f64::NAN; num_pairs];
+        let mut enc_tuples = Vec::with_capacity(num_pairs);
+
+        for i in 0..n {
+            if cands[i].is_empty() {
+                continue;
+            }
+            let ei = enc_of_var[i];
+            let ci_off = ei as usize * dims;
+            for j in i + 1..n {
+                if cands[j].is_empty() {
+                    continue;
+                }
+                let ej = enc_of_var[j];
+                let cj_off = ej as usize * dims;
+                let mut obs_l1 = 0usize;
+                for d in 0..dims {
+                    obs_l1 += (coords[ci_off + d] - coords[cj_off + d]).unsigned_abs() as usize;
+                }
+                let obs_p = probs_by_l1[obs_l1];
+                let mut d_min = u16::MAX;
+                let mut d_max = 0u16;
+                for d in 1..=max_possible_l1 {
+                    if (obs_p - probs_by_l1[d]).abs() <= active_eps {
+                        if (d as u16) < d_min {
+                            d_min = d as u16;
+                        }
+                        if (d as u16) > d_max {
+                            d_max = d as u16;
+                        }
+                    }
+                }
+                if d_min != u16::MAX {
+                    let ti = tri_index(i, j, n);
+                    allowed_l1_range[ti] = (d_min, d_max);
+                    obs_probs[ti] = obs_p;
+                    enc_tuples.push(vec![ei.min(ej), ei.max(ej)]);
+                }
+            }
+        }
+
+        let range_mb = allowed_l1_range.len() as f64 * 4.0 / 1e6;
+        let obs_mb = obs_probs.len() as f64 * 8.0 / 1e6;
+        info!(
+            "Flat direct lazy oracle: {} constrained pairs, {:.1} MB (ranges {:.1} MB + obs {:.1} MB, monotone={})",
+            enc_tuples.len(),
+            range_mb + obs_mb,
+            range_mb,
+            obs_mb,
+            is_monotone
+        );
+
+        (
+            Self {
+                n,
+                dims,
+                sizes,
+                flat_strides,
+                coords,
+                allowed_l1_range,
+                probs_by_l1: probs_by_l1.to_vec(),
+                obs_probs,
+                active_eps,
+                is_monotone,
+            },
+            enc_tuples,
+        )
+    }
+
+    #[inline]
+    pub fn cells(&self) -> usize {
+        self.coords.len() / self.dims.max(1)
+    }
+
+    #[inline]
+    pub fn l1_range(&self, i: usize, j: usize) -> Option<(u16, u16)> {
+        let (lo, hi) = if i < j {
+            self.allowed_l1_range[tri_index(i, j, self.n)]
+        } else {
+            self.allowed_l1_range[tri_index(j, i, self.n)]
+        };
+        (lo != u16::MAX).then_some((lo, hi))
+    }
+
+    #[inline]
+    pub fn is_constrained(&self, i: usize, j: usize) -> bool {
+        self.l1_range(i, j).is_some()
+    }
+
+    #[inline]
+    pub fn allows_val(&self, i: usize, a: i32, j: usize, b: i32) -> bool {
+        if a == b {
+            return false;
+        }
+        let ti = if i < j {
+            tri_index(i, j, self.n)
+        } else {
+            tri_index(j, i, self.n)
+        };
+        let (lo, hi) = self.allowed_l1_range[ti];
+        if lo == u16::MAX {
+            return true;
+        }
+        let a_off = a as usize * self.dims;
+        let b_off = b as usize * self.dims;
+        let mut d = 0i32;
+        for k in 0..self.dims {
+            d += (self.coords[a_off + k] - self.coords[b_off + k]).abs();
+        }
+        let du = d as u16;
+        if du < lo || du > hi {
+            return false;
+        }
+        if self.is_monotone {
+            true
+        } else {
+            (self.obs_probs[ti] - self.probs_by_l1[d as usize]).abs() <= self.active_eps
+        }
+    }
+
+    /// Exact enumeration of all in-bounds grid cells `b != fixed_val` consistent with
+    /// `(fixed_var = fixed_val, target_var = b)`, emitted in strictly ascending flat index order.
+    pub fn enumerate_candidates_from(
+        &self,
+        fixed_var: usize,
+        fixed_val: i32,
+        target_var: usize,
+        out: &mut Vec<i32>,
+    ) {
+        out.clear();
+        let Some((lo_u, hi_u)) = self.l1_range(fixed_var, target_var) else {
+            let cells = self.cells() as i32;
+            out.reserve(cells as usize);
+            for v in 0..cells {
+                if v != fixed_val {
+                    out.push(v);
+                }
+            }
+            return;
+        };
+        let lo_d = (lo_u as i32).max(1);
+        let hi_d = hi_u as i32;
+        let off = fixed_val as usize * self.dims;
+        match self.dims {
+            3 => {
+                let (cx, cy, cz) = (self.coords[off], self.coords[off + 1], self.coords[off + 2]);
+                let (sx, sy, sz) = (self.sizes[0] as i32, self.sizes[1] as i32, self.sizes[2] as i32);
+                let (stx, sty) = (self.flat_strides[0], self.flat_strides[1]);
+                let x_lo = (cx - hi_d).max(0);
+                let x_hi = (cx + hi_d).min(sx - 1);
+                for x in x_lo..=x_hi {
+                    let dx = (x - cx).abs();
+                    let rem_hi_y = hi_d - dx;
+                    let rem_lo_y = (lo_d - dx).max(0);
+                    let y_lo = (cy - rem_hi_y).max(0);
+                    let y_hi = (cy + rem_hi_y).min(sy - 1);
+                    let bx = x * stx;
+                    for y in y_lo..=y_hi {
+                        let dy = (y - cy).abs();
+                        let rem_hi_z = rem_hi_y - dy;
+                        let rem_lo_z = (rem_lo_y - dy).max(0);
+                        let bxy = bx + y * sty;
+                        if rem_lo_z == 0 {
+                            let z_lo = (cz - rem_hi_z).max(0);
+                            let z_hi = (cz + rem_hi_z).min(sz - 1);
+                            for z in z_lo..=z_hi {
+                                let v = bxy + z;
+                                if v != fixed_val {
+                                    out.push(v);
+                                }
+                            }
+                        } else {
+                            if cz >= rem_lo_z {
+                                let z_lo = (cz - rem_hi_z).max(0);
+                                let z_hi = (cz - rem_lo_z).min(sz - 1);
+                                for z in z_lo..=z_hi {
+                                    out.push(bxy + z);
+                                }
+                            }
+                            if cz + rem_lo_z < sz {
+                                let z_lo = (cz + rem_lo_z).max(0);
+                                let z_hi = (cz + rem_hi_z).min(sz - 1);
+                                for z in z_lo..=z_hi {
+                                    out.push(bxy + z);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            2 => {
+                let (cx, cy) = (self.coords[off], self.coords[off + 1]);
+                let (sx, sy) = (self.sizes[0] as i32, self.sizes[1] as i32);
+                let stx = self.flat_strides[0];
+                let x_lo = (cx - hi_d).max(0);
+                let x_hi = (cx + hi_d).min(sx - 1);
+                for x in x_lo..=x_hi {
+                    let dx = (x - cx).abs();
+                    let rem_hi_y = hi_d - dx;
+                    let rem_lo_y = (lo_d - dx).max(0);
+                    let bx = x * stx;
+                    if rem_lo_y == 0 {
+                        let y_lo = (cy - rem_hi_y).max(0);
+                        let y_hi = (cy + rem_hi_y).min(sy - 1);
+                        for y in y_lo..=y_hi {
+                            let v = bx + y;
+                            if v != fixed_val {
+                                out.push(v);
+                            }
+                        }
+                    } else {
+                        if cy >= rem_lo_y {
+                            let y_lo = (cy - rem_hi_y).max(0);
+                            let y_hi = (cy - rem_lo_y).min(sy - 1);
+                            for y in y_lo..=y_hi {
+                                out.push(bx + y);
+                            }
+                        }
+                        if cy + rem_lo_y < sy {
+                            let y_lo = (cy + rem_lo_y).max(0);
+                            let y_hi = (cy + rem_hi_y).min(sy - 1);
+                            for y in y_lo..=y_hi {
+                                out.push(bx + y);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let center = &self.coords[off..off + self.dims];
+                fn rec(
+                    oracle: &FlatDirectOracle,
+                    center: &[i32],
+                    axis: usize,
+                    acc_d: i32,
+                    acc_val: i32,
+                    lo_d: i32,
+                    hi_d: i32,
+                    fixed_val: i32,
+                    out: &mut Vec<i32>,
+                ) {
+                    let c = center[axis];
+                    let s = oracle.sizes[axis] as i32;
+                    let stride = oracle.flat_strides[axis];
+                    let rem_hi = hi_d - acc_d;
+                    let rem_lo = (lo_d - acc_d).max(0);
+                    if axis + 1 == oracle.dims {
+                        if rem_lo == 0 {
+                            let v_lo = (c - rem_hi).max(0);
+                            let v_hi = (c + rem_hi).min(s - 1);
+                            for coord in v_lo..=v_hi {
+                                let v = acc_val + coord * stride;
+                                if v != fixed_val {
+                                    out.push(v);
+                                }
+                            }
+                        } else {
+                            if c >= rem_lo {
+                                let v_lo = (c - rem_hi).max(0);
+                                let v_hi = (c - rem_lo).min(s - 1);
+                                for coord in v_lo..=v_hi {
+                                    out.push(acc_val + coord * stride);
+                                }
+                            }
+                            if c + rem_lo < s {
+                                let v_lo = (c + rem_lo).max(0);
+                                let v_hi = (c + rem_hi).min(s - 1);
+                                for coord in v_lo..=v_hi {
+                                    out.push(acc_val + coord * stride);
+                                }
+                            }
+                        }
+                    } else {
+                        let v_lo = (c - rem_hi).max(0);
+                        let v_hi = (c + rem_hi).min(s - 1);
+                        for coord in v_lo..=v_hi {
+                            rec(
+                                oracle,
+                                center,
+                                axis + 1,
+                                acc_d + (coord - c).abs(),
+                                acc_val + coord * stride,
+                                lo_d,
+                                hi_d,
+                                fixed_val,
+                                out,
+                            );
+                        }
+                    }
+                }
+                rec(self, center, 0, 0, 0, lo_d, hi_d, fixed_val, out);
+            }
+        }
+        if !self.is_monotone {
+            out.retain(|&v| self.allows_val(fixed_var, fixed_val, target_var, v));
+        }
+    }
+
+    /// Exact verification of all `0 <= i < j < n` pairs on a complete distinct assignment.
+    #[inline]
+    pub fn all_pairs_valid(&self, assignment: &[i32]) -> bool {
+        let n = self.n;
+        if self.dims == 3 && self.is_monotone {
+            let pts: Vec<[i32; 3]> = assignment
+                .iter()
+                .map(|&v| {
+                    let o = v as usize * 3;
+                    [self.coords[o], self.coords[o + 1], self.coords[o + 2]]
+                })
+                .collect();
+            let mut idx = 0usize;
+            for i in 0..n {
+                let [xi, yi, zi] = pts[i];
+                let len = n - i - 1;
+                let row = &self.allowed_l1_range[idx..idx + len];
+                idx += len;
+                for (&(lo, hi), &[xj, yj, zj]) in row.iter().zip(&pts[i + 1..]) {
+                    if lo != u16::MAX {
+                        let d = ((xi - xj).abs() + (yi - yj).abs() + (zi - zj).abs()) as u16;
+                        if d < lo || d > hi {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if self.dims == 2 && self.is_monotone {
+            let pts: Vec<[i32; 2]> = assignment
+                .iter()
+                .map(|&v| {
+                    let o = v as usize * 2;
+                    [self.coords[o], self.coords[o + 1]]
+                })
+                .collect();
+            let mut idx = 0usize;
+            for i in 0..n {
+                let [xi, yi] = pts[i];
+                let len = n - i - 1;
+                let row = &self.allowed_l1_range[idx..idx + len];
+                idx += len;
+                for (&(lo, hi), &[xj, yj]) in row.iter().zip(&pts[i + 1..]) {
+                    if lo != u16::MAX {
+                        let d = ((xi - xj).abs() + (yi - yj).abs()) as u16;
+                        if d < lo || d > hi {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        for i in 0..n {
+            for j in i + 1..n {
+                if !self.allows_val(i, assignment[i], j, assignment[j]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Shared pair-constraint oracle used by `LazyPairTable` and `CpModel::solve_partition`.
 #[derive(Debug)]
 pub enum LazyPairOracle {
     Bits(PairBits),
     Direct(DirectPairOracle),
+    Flat(FlatDirectOracle),
 }
 
 impl LazyPairOracle {
@@ -227,6 +661,7 @@ impl LazyPairOracle {
         match self {
             LazyPairOracle::Bits(b) => b.n,
             LazyPairOracle::Direct(d) => d.n,
+            LazyPairOracle::Flat(f) => f.n,
         }
     }
 
@@ -235,6 +670,7 @@ impl LazyPairOracle {
         match self {
             LazyPairOracle::Bits(b) => b.offset(i, j).is_some(),
             LazyPairOracle::Direct(d) => d.is_constrained(i, j),
+            LazyPairOracle::Flat(f) => f.is_constrained(i, j),
         }
     }
 
@@ -242,7 +678,7 @@ impl LazyPairOracle {
     pub fn cand_index(&self, i: usize, a: i32) -> Option<usize> {
         match self {
             LazyPairOracle::Bits(b) => b.cands[i].binary_search(&(a as i64)).ok(),
-            LazyPairOracle::Direct(_) => None,
+            LazyPairOracle::Direct(_) | LazyPairOracle::Flat(_) => None,
         }
     }
 
@@ -275,6 +711,7 @@ impl LazyPairOracle {
                 bits.allowed(off, i, ia, j, ib)
             }
             LazyPairOracle::Direct(direct) => direct.allows_val(i, a, j, b),
+            LazyPairOracle::Flat(flat) => flat.allows_val(i, a, j, b),
         }
     }
 }

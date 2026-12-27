@@ -143,6 +143,21 @@ impl Translator {
         )
     }
 
+    /// Same as `final_databases`, but consumes `last_solutions` immediately after transposing so
+    /// large solution sets (e.g. 441,840 `nh` DBs) do not stay resident twice in memory.
+    pub fn take_final_databases(&mut self) -> Option<HashMap<i64, Vec<i64>>> {
+        if !self.final_from_lazy {
+            return None;
+        }
+        let sols = self.last_solutions.take()?;
+        Some(
+            self.var_index_map
+                .values()
+                .map(|&(idx, enc)| (enc, sols.iter().map(|s| s[idx as usize]).collect()))
+                .collect(),
+        )
+    }
+
     pub fn get_var_index_map(&self) -> HashMap<IntVar, (i32, i64)> {
         return self.var_index_map.clone();
     }
@@ -940,6 +955,93 @@ impl Translator {
         let updated = self
             .finish_global_round(1, enc_tuples, solutions, 0, validate_candidate)
             .expect("Failed finishing direct lazy round");
+        self.t_assignment_archive.insert(2, updated);
+    }
+
+    /// Perfect setting, t = 2, noiseless `flat`: on-the-fly `FlatDirectOracle` using L1
+    /// semi-perimeter intervals (zero `DomPair` or bitset allocation).
+    pub fn process_t2_direct_flat<V>(
+        &mut self,
+        low: &[i64],
+        high: &[i64],
+        value_coords: &[Vec<i64>],
+        probs_by_l1: &[f64],
+        active_eps: f64,
+        validate_candidate: &V,
+    ) where
+        V: Fn(&[i64], &[i64]) -> (bool, f64) + Sync + Send,
+    {
+        let t1_assignments = self
+            .t_assignment_archive
+            .get(&1)
+            .expect("Missing t=1 cache!")
+            .clone();
+
+        let n = self.proto_model.num_vars;
+        let mut enc_of_var = vec![0i64; n];
+        for (idx, enc) in self.var_index_map.values() {
+            enc_of_var[*idx as usize] = *enc;
+        }
+        let mut cands = vec![Vec::new(); n];
+        for (enc_tuple, assigns) in &t1_assignments {
+            let idx = self.var_index_map[&self.enc_id_to_intvar[&enc_tuple[0]]].0 as usize;
+            let mut c: Vec<i64> = assigns.iter().map(|a| a[0]).collect();
+            c.sort_unstable();
+            c.dedup();
+            cands[idx] = c;
+        }
+
+        let (oracle, enc_tuples) = crate::LAMA::lazy_pairs::FlatDirectOracle::build(
+            &enc_of_var,
+            &cands,
+            low,
+            high,
+            value_coords,
+            probs_by_l1,
+            active_eps,
+        );
+        for i in 0..n {
+            let ei = enc_of_var[i];
+            if cands[i].binary_search(&ei).is_ok() {
+                self.found_map.insert(ei, (true, 0.0));
+            }
+        }
+        if enc_tuples.is_empty() {
+            panic!("Flat direct lazy pair oracle found no constrained pairs!");
+        }
+
+        let mut mini_model = self.proto_model.clone();
+        mini_model.lazy_pairs = Some(std::sync::Arc::new(
+            crate::LAMA::lazy_pairs::LazyPairOracle::Flat(oracle),
+        ));
+        mini_model.validate(&self.var_index_map);
+        let response = mini_model.solve(self.upper, false);
+        drop(mini_model);
+        let solutions = response.expect("Flat direct lazy pair solver returned Infeasible");
+
+        if self.max_t == 2 {
+            debug!(
+                "Finished flat direct lazy mini-solve with {} possible reconstructions",
+                solutions.len()
+            );
+            info!(
+                "Flat direct lazy pair round is the last round (t = 2): {} databases are the output, \
+                 skipping the table rebuild and the final solve",
+                solutions.len()
+            );
+            self.metadata.recons_per_t.insert(2, solutions.len());
+            self.metadata.constraints_per_t.insert(2, enc_tuples.len());
+            self.last_solutions = Some(solutions);
+            self.final_from_lazy = true;
+            self.do_debug();
+            self.reset_debug();
+            self.t_assignment_archive.insert(2, HashMap::new());
+            return;
+        }
+
+        let updated = self
+            .finish_global_round(1, enc_tuples, solutions, 0, validate_candidate)
+            .expect("Failed finishing flat direct lazy round");
         self.t_assignment_archive.insert(2, updated);
     }
 

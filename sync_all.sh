@@ -29,7 +29,7 @@ for arg in "$@"; do
 done
 
 echo "== Syncing LAMa databases from hopper..."
-rsync -av --update --prune-empty-dirs "${size_opt[@]}" "$@" \
+rsync -avz --update --prune-empty-dirs "${size_opt[@]}" "$@" \
   --include='/50x50_pad*/' --include='/50x50_pad*_run*/' \
   --include='/50x50/' --include='/50x50_run*/' \
   --include='/16x16x14/' --include='/6x6*/' \
@@ -49,7 +49,7 @@ if [[ "${SYNC_REMIN:-1}" != 0 ]]; then
   echo
   echo "== Checking/syncing REMIN-edit results from $REMIN_REMOTE -> $REMIN_LOCAL/..."
   mkdir -p "$REMIN_LOCAL"
-  if rsync -av --update "${size_opt[@]}" "$@" \
+  if rsync -avz --update "${size_opt[@]}" "$@" \
       --include='*.json' --exclude='*' \
       "$REMIN_REMOTE" "$REMIN_LOCAL/"; then
     copied=0

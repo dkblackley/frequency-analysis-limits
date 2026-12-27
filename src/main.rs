@@ -204,13 +204,13 @@ fn split_run_suffix(name: &str) -> (&str, Option<&str>) {
     (name, None)
 }
 
-/// When `--padding > 0` for a 2D dataset, ensure `<base>_pad<P>/<name>/<name>.json` exists:
-/// if missing, load the unpadded dataset (e.g. `50x50/<name>/<name>.json`), shift every point by
-/// `(+P, +P)` so it sits centered inside the padded grid, and atomically write it to
-/// `<base>_pad<P>/<name>/<name>.json`. Subsequent runs load the existing padded file directly.
+/// When `--padding > 0` for a 2D dataset or 3D `nh`, ensure `<base>_pad<P>/<name>/<name>.json` exists:
+/// if missing, load the unpadded dataset (e.g. `50x50/<name>/<name>.json` or `16x16x14/nh/nh.json`),
+/// shift every point by `+P` on each axis so it sits centered inside the padded grid, and atomically
+/// write it to `<base>_pad<P>/<name>/<name>.json`. Subsequent runs load the existing padded file directly.
 /// Returns the effective `dir_path` to use (preserving any `_run<k>` suffix).
 fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
-    if padding <= 0 || name == "grid" || name == "nh" {
+    if padding <= 0 || name == "grid" {
         return dir_path.to_string();
     }
 
@@ -247,7 +247,11 @@ fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
         debug!("Using existing padded dataset {}", padded_file.display());
     } else {
         let primary_src = unpadded_dir.join(name).join(format!("{name}.json"));
-        let fallback_src = parent.join("50x50").join(name).join(format!("{name}.json"));
+        let fallback_grid = if name == "nh" { "16x16x14" } else { "50x50" };
+        let fallback_src = parent
+            .join(fallback_grid)
+            .join(name)
+            .join(format!("{name}.json"));
         let src_file = if primary_src.exists() {
             primary_src
         } else if fallback_src.exists() {
@@ -267,31 +271,54 @@ fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
                 src_file.display()
             )
         });
-        let coords: Vec<[u64; 2]> = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            panic!(
-                "Failed to parse unpadded dataset {}: {e}",
-                src_file.display()
-            )
-        });
-        let pad_u = padding as u64;
-        let shifted: Vec<[u64; 2]> = coords
-            .into_iter()
-            .map(|[x, y]| [x + pad_u, y + pad_u])
-            .collect();
-
         if let Some(dir) = padded_file.parent() {
             fs::create_dir_all(dir).expect("Failed to create padded dataset directory");
         }
         let tmp_file = padded_file.with_extension(format!("json.tmp.{}", std::process::id()));
         let f = fs::File::create(&tmp_file).expect("Failed to create temp padded dataset file");
-        serde_json::to_writer_pretty(f, &shifted).expect("Failed to write padded dataset JSON");
+        let n_points = if name == "nh" {
+            let coords: Vec<[f64; 3]> = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to parse unpadded 3D dataset {}: {e}",
+                    src_file.display()
+                )
+            });
+            let shifted: Vec<[i64; 3]> = coords
+                .into_iter()
+                .map(|[x, y, z]| {
+                    [
+                        (x.round() as i64) + padding,
+                        (y.round() as i64) + padding,
+                        (z.round() as i64) + padding,
+                    ]
+                })
+                .collect();
+            let count = shifted.len();
+            serde_json::to_writer_pretty(f, &shifted).expect("Failed to write padded dataset JSON");
+            count
+        } else {
+            let coords: Vec<[u64; 2]> = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to parse unpadded dataset {}: {e}",
+                    src_file.display()
+                )
+            });
+            let pad_u = padding as u64;
+            let shifted: Vec<[u64; 2]> = coords
+                .into_iter()
+                .map(|[x, y]| [x + pad_u, y + pad_u])
+                .collect();
+            let count = shifted.len();
+            serde_json::to_writer_pretty(f, &shifted).expect("Failed to write padded dataset JSON");
+            count
+        };
         fs::rename(&tmp_file, &padded_file).expect("Failed to finalize padded dataset JSON");
         info!(
             "Created padded dataset {} from {} (+{} on each axis, {} points)",
             padded_file.display(),
             src_file.display(),
             padding,
-            shifted.len()
+            n_points
         );
     }
 
@@ -481,5 +508,52 @@ mod tests {
         let eff3 = ensure_padded_dataset(run1.to_str().unwrap(), "toy", 10);
         assert_eq!(eff3, run1.to_str().unwrap());
         assert!(run1.join("toy").join("toy.json").exists());
+    }
+
+    #[test]
+    fn ensure_padded_dataset_3d_nh_creates_and_reloads_without_double_padding() {
+        use frequency_analysis_limits::dataloader::three_d::ThreeDMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("16x16x14").join("nh");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let raw_pts: Vec<[i64; 3]> = vec![[1, 1, 1], [8, 10, 7], [16, 16, 14]];
+        std::fs::write(
+            src_dir.join("nh.json"),
+            serde_json::to_string(&raw_pts).unwrap(),
+        )
+        .unwrap();
+
+        let pad_dir = tmp.path().join("16x16x14_pad10");
+        let eff = ensure_padded_dataset(pad_dir.to_str().unwrap(), "nh", 10);
+        assert_eq!(eff, pad_dir.to_str().unwrap());
+        let pad_file = pad_dir.join("nh").join("nh.json");
+        assert!(pad_file.exists());
+        let saved: Vec<[i64; 3]> =
+            serde_json::from_str(&std::fs::read_to_string(&pad_file).unwrap()).unwrap();
+        assert_eq!(saved, vec![[11, 11, 11], [18, 20, 17], [26, 26, 24]]);
+
+        // Loading padded file with ThreeDMap::new_unscaled_padded(..., (10,10), (10,10), (10,10))
+        // must produce a 36x36x34 grid [0..35, 0..35, 0..33] with true points decrypted to [0..15, 0..15, 0..13].
+        let locs = ThreeDMap::load_array_locations_from_file(pad_file.to_str().unwrap()).unwrap();
+        let map = ThreeDMap::new_unscaled_padded(locs, "nh", (10, 10), (10, 10), (10, 10)).unwrap();
+        assert_eq!(map.get_dom_pair(), (vec![0, 0, 0], vec![35, 35, 33]));
+        let decrypted: Vec<Vec<f64>> = map
+            .get_universe()
+            .iter()
+            .map(|v| map.decrypt_point_f64(v))
+            .collect();
+        assert_eq!(
+            decrypted,
+            vec![
+                vec![0.0, 0.0, 0.0],
+                vec![7.0, 9.0, 6.0],
+                vec![15.0, 15.0, 13.0]
+            ]
+        );
+
+        // Reloading via unpadded dir with --padding 10 redirects to 16x16x14_pad10 without overwriting.
+        let eff2 = ensure_padded_dataset(tmp.path().join("16x16x14").to_str().unwrap(), "nh", 10);
+        assert_eq!(eff2, pad_dir.to_str().unwrap());
     }
 }

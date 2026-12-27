@@ -21,7 +21,6 @@ FIG_WIDTH = 7.0
 ROW_PANEL_HEIGHT = 0.75        # Subplot height for multi-panel 1-row plots
 FALZON_PANEL_HEIGHT = 0.45     # Subplot height for Falzon histogram rows
 SINGLE_PANEL_HEIGHT = 1.0      # Subplot height for 1-panel figures (time per recon)
-SPATIAL_2D_PANEL_HEIGHT = 0.9 # Subplot height for 2D spatial reconstructions
 FIG_HEIGHT_3D = 1.75            # Total height for 2-panel 3D reconstruction
 
 # Convenience default figsize height for matplotlib rcParams
@@ -32,11 +31,9 @@ AXES_LINEWIDTH = 0.75
 LINE_WIDTH = 1.5
 MARKER_SIZE = 4.5
 LEGEND_MARKERSCALE = 1.5           # Scale factor for line-plot markers inside legends
-LEGEND_MARKER_SIZE = 5.0           # Point diameter (pt) for scatter-plot dots inside legends
 LEGEND_COLUMNSPACING = 0.5         # Horizontal gap between legend entries (font-size units)
 LEGEND_HANDLETEXTPAD = 0.25        # Horizontal gap between legend icon and its text (font-size units)
 LEGEND_HANDLELENGTH = 1.25          # Width of line/bar/patch handles in legends (font-size units)
-LEGEND_SCATTER_HANDLELENGTH = 0.8  # Width of dot-only handles in scatter legends (font-size units)
 LEGEND_ROW_GAP = 0.06              # Vertical gap (in) between stacked legend rows
 SAVE_PAD_INCHES = 0.02
 

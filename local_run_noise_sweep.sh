@@ -29,7 +29,7 @@ DATA_DIR="databases/${GRID}"
 FAILED_RUNS=()
 
 echo "Building project..."
-RUSTFLAGS="" cargo build --release
+cargo build --release
 if [ $? -ne 0 ]; then
     echo "Build failed."
     exit 1

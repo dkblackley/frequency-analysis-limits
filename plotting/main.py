@@ -43,7 +43,7 @@ from print_noise_table import (
     print_noise_sweep_latex,
     save_noise_sweep_csv,
 )
-from spatial_reconstructions import plot_3d_reconstruction, plot_spatial_reconstruction
+from spatial_reconstructions import plot_3d_reconstruction
 from dump_3d_points import dump_3d_points
 
 # ==========================================
@@ -85,13 +85,12 @@ DEFAULT_GRID = "50x50"
 SCORE = "mse"
 SCORE_LABEL = "MSE (log)"  # y-axis title of both plots, whatever SCORE is
 
-# Orientation of LAMa's outputs in the convex-hull and box plots (data_loader.aligned_lama_space), uniform only: every
-# run is re-oriented as a whole with the grid symmetry closest to LAMa's own run 1 at 1% of the queries (same dataset).
-# No ground truth, but that run may itself be mirrored, and then all of them are. Where it does not exist, the first
-# run there is at 1%, else the 5% run (a note is printed). Other modes per distribution: "truth" = closest to the TRUE
-# database (an oracle, must be disclosed), a number = closest to all outputs at that query percent.
+# Orientation of LAMa's outputs in the convex-hull and box plots (data_loader.aligned_lama_space), uniform only:
+# the output file is re-oriented as a whole with the grid symmetry closest to LAMa's mean output at 1% of the
+# queries (same dataset), falling back to 5% if missing. No ground truth, though that reference may itself be
+# mirrored. Other modes per distribution: "truth" = closest to the TRUE database (an oracle, must be disclosed).
 # {} = everything as saved.
-LAMA_ALIGN = {"uniform": (1.0, 1)}
+LAMA_ALIGN = {"uniform": 1.0}
 
 
 def setup_sleek_style():
@@ -159,7 +158,7 @@ if __name__ == "__main__":
 
     # # ---------------------------------------------------------
     # # 2. Query Percent vs MSE (Convex Hulls), DEFAULT_GRID (50x50; 50x50_pad10 = the 70x70 padded grid), score = SCORE
-    # # LAMa: databases/<DEFAULT_GRID>/<db>/limits (merged runs); Even Less / Remin: databases/<DEFAULT_GRID>/<db>/{even_less,remin}.
+    # # LAMa: databases/<DEFAULT_GRID>/<db>/limits; Even Less / Remin: databases/<DEFAULT_GRID>/<db>/{even_less,remin}.
     # # (The paper's original figure used 15x15: grid="15x15", limits_grid="15x15_average",
     # #  query_percents=(10.0, 20.0, 30.0), ylim=(-2, 85), yticks=(0, 40, 80), metrics=("centroid", "diameter") at the time; diameter is no longer plotted.)
     # # y-axis keys: N_YTICKS / Y_TICKS / Y_TICKS_BY_DATASET at the top of plot_convex_mse.py.
@@ -178,7 +177,7 @@ if __name__ == "__main__":
     #                     grid_tag=f"_{DEFAULT_GRID}", xticks=query_percents_50, xscale="category", score=SCORE)
 
     # # BOX PLOTS (DEFAULT_GRID, score = SCORE): MSE / pairwise MSE of every database in each method's reconstruction space.
-    # # LAMa = its output DBs, uniform re-oriented as LAMA_ALIGN says (to LAMa's 1% run 1), others as saved;
+    # # LAMa = its output DBs, uniform re-oriented as LAMA_ALIGN says (to LAMa's 1% output), others as saved;
     # # Even Less / Remin = data_loader.BASELINE_SPACE (default "grid_extended": BASELINE_SAMPLES = 1000 placements,
     # # scales 0.1-2.5 x the grid, shifted right / up only, kept if at least one record is on the grid; no truth).
     # # Binary .npz caches are stored under ../figures/box/ (and parsed LAMa arrays under ../figures/lama_cache/);
@@ -302,22 +301,6 @@ if __name__ == "__main__":
     #                                           grid=DEFAULT_GRID, limits_grid=DEFAULT_GRID)
     # for db in datasets:
     #     plot_running_time_lines(time_lines, db, distributions, OUTPUT_DIR, METHOD_ORDER, COLORS, MARKERS, LABELS)
-
-    # print("Generating 2D Spatial Reconstruction Plots...")
-    # for db in datasets:
-    #     # Assuming you ran the 50x50 grids in Rust, updating the path accordingly
-    #     grid_size = 50
-    #     json_path = f"../figures/{grid_size}x{grid_size}_recon/{db}_uniform_spatial_data.json"
-    #
-    #     plot_spatial_reconstruction(
-    #         json_path=json_path,
-    #         dataset=db,
-    #         dist="uniform",
-    #         output_dir=OUTPUT_DIR,
-    #         method_order=METHOD_ORDER,
-    #         colors=COLORS,
-    #         labels=LABELS)
-
 
     # ---------------------------------------------------------
     # 3D Spatial Reconstruction Plots

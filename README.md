@@ -113,7 +113,6 @@ Baseline outputs (`even_less`, `remin`, `reminp`) are expected under `<root_dir>
 
 ## Cluster Scripts
 
-- `run_me.sh`: Slurm sweep manager (builds snapshots via `build_bin.slurm`, dispatches `run_lama_one.slurm`, merges multi-run outputs via `merge_runs.py`).
-- `special_highdim.sh` / `run_lama_bigmem.slurm`: High-memory 5D/6D runs.
-- `delete_results.sh` / `remove_archives.sh` / `sync_all.sh`: Result management utilities.
+- `run_me.sh`: Single-run Slurm sweep manager (builds snapshots via `build_bin.slurm` and dispatches `run_lama_one.slurm` directly into `databases/<grid>/`).
+- `build_bin.slurm` / `run_lama_one.slurm`: Slurm build and execution wrappers for `rust_env.sif` (configurable via `CONTAINER`, `SLURM_MODULES`, `BIND_DIR`, `ORTOOLS_DIR`, and `CARGO_CACHE`).
 - `local_run_noise_sweep.sh`: Local TV-noise sweep helper.

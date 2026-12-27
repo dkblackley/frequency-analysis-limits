@@ -29,18 +29,22 @@ __pycache__/
 .venv/
 venv/
 
-# run_me.sh outputs (binary snapshots, slurm logs, resource_usage.tsv)
+# run_me.sh outputs (binary snapshots, cargo cache, slurm logs, resource_usage.tsv)
 /bin/
+/.cargo_home/
 /logs/
 LAMA_*.out
 LAMA_*.err
 slurm-*.out
 slurm-*.err
 
+# JSON data & outputs (keep devcontainer config)
+*.json
+!.devcontainer/devcontainer.json
+
 # Rendered figures & generated reports/outputs
 *.pdf
 /plotting/plots/
-/vc_bounds_results.json
 /summary.md
 
 # OS / editor swap files

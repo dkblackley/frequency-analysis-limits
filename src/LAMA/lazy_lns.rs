@@ -96,7 +96,7 @@ pub struct LnsConfig {
     /// Phase 1: fill the freed records beyond the violated pair with records that are themselves in a
     /// pair outside epsilon with one of the two (then any violated record, then random), instead of
     /// random records. Opt-in (--lns-related-fill): on the tight 2D datasets (few free cells) restarts got
-    /// stuck 1-9 pairs short with it (hopper, Dec 25: 1-5 of 6 runs per dataset missed consistency in 60 s,
+    /// stuck 1-9 pairs short with it (1-5 of 6 runs per dataset missed consistency in 60 s,
     /// none without it); on the 6x6x6 grid (many free cells) it was the fastest. false = random.
     pub related_fill: bool,
     /// Epsilon of validate (for the OR-Tools start's tightened levels; 0 = unknown)
@@ -210,7 +210,7 @@ pub struct LnsSummary {
     pub pool_saturated: bool,
     pub lns_seconds: f64,
     /// Seconds after the LNS began (t = 1 start solve included) at which the first restart reached a
-    /// fully consistent database (None = none did). run_me.sh's time limits are sized from this.
+    /// fully consistent database (None = none did). Useful for sizing Slurm time limits.
     #[serde(default)]
     pub first_consistent_secs: Option<f64>,
     /// How often a restart continued from a copy of the best restart (LnsConfig::elite_every; 0 = never)
@@ -671,7 +671,7 @@ impl<'a> PairLns<'a> {
                 }
                 let done = steps_done.fetch_add(1, Ordering::Relaxed) + 1;
                 pb.inc(1);
-                // Plain log line about once a minute (the progress bar is hidden in slurm logs); run_me.sh status reads it
+                // Plain log line about once a minute (the progress bar is hidden in slurm logs)
                 let total_steps = cfg.restarts * cfg.steps_per_restart;
                 let due = {
                     let mut last = last_log.lock().unwrap();

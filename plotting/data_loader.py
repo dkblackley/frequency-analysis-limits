@@ -80,17 +80,12 @@ def _config_source_sigs(base_dir, grid, limits_grid, db, distributions, methods,
                 elif meth == "limits":
                     qf = f"{q / 100.0:g}"
                     sigs[f"l:{dist}:{q:g}"] = _file_sig(f"{base_dir}/{limits_grid}/{db}/limits/{db}_{dist}_p{qf}_reconstruction.json")
-                    sigs[f"lr:{dist}:{q:g}"] = _file_sig(f"{base_dir}/{limits_grid}/{db}/limits/results_{db}_{dist}_p{qf}.json")
         if "limits" in methods:
             align = (lama_align or {}).get(dist)
-            if isinstance(align, (tuple, list)):
-                for aq in {float(align[0]), float(FALLBACK_ALIGN_PCT)}:
+            if align is not None and align != "truth":
+                for aq in {float(align), float(FALLBACK_ALIGN_PCT)}:
                     qf = f"{aq / 100.0:g}"
                     sigs[f"ar:{dist}:{aq:g}"] = _file_sig(f"{base_dir}/{limits_grid}/{db}/limits/{db}_{dist}_p{qf}_reconstruction.json")
-                    sigs[f"arr:{dist}:{aq:g}"] = _file_sig(f"{base_dir}/{limits_grid}/{db}/limits/results_{db}_{dist}_p{qf}.json")
-            elif align is not None and align != "truth":
-                qf = f"{float(align) / 100.0:g}"
-                sigs[f"ar:{dist}:{float(align):g}"] = _file_sig(f"{base_dir}/{limits_grid}/{db}/limits/{db}_{dist}_p{qf}_reconstruction.json")
     return sigs
 
 # Size of a baseline's (Even Less / Remin) reconstruction space: placements drawn per config. One knob for
@@ -282,9 +277,9 @@ def _fit_scale_factor(ext, sides, scale):
 def grid_extended_placement_space(embedding, n, num_samples=BASELINE_SAMPLES, seed=0, rot_step=EXT_ROT_STEP,
                                   scales=EXT_SCALES, extra_rot_step=EXT_EXTRA_ROT_STEP):
     """
-    DEFAULT since 2026-12-18 (space="grid_extended"). Generic nD placement space (2D, 3D, 4D, ...): like
-    grid_placement_space, but a placement that sticks out of the grid is KEPT, whole, as long as at least one
-    record lands inside [1, sides]. No plaintext used. `n` may be a grid name ('16x16x14'), a scalar side
+    DEFAULT since 2026-12-18 (space="grid_extended"). Generic nD placement space (2D, 3D, 4D, ...):
+    a placement that sticks out of the grid is KEPT, whole, as long as at least one record lands inside
+    [1, sides]. No plaintext used. `n` may be a grid name ('16x16x14'), a scalar side
     length (same on every axis), or a per-axis sequence of side lengths. num_samples placements, each:
       1. reflected (x_0 -> -x_0) or not, then rotated in every coordinate plane (i, j): rot_step degrees
          (default 45: 0, 45, ..., 315; 12.5% of 360) in plane (0, 1), and extra_rot_step degrees (default 45: 12.5% of 360)
@@ -690,111 +685,48 @@ def box_grid_symmetries(points, sides):
     return out
 
 
-def lama_run_indices(base_dir, grid, db, dist, query_pct, n_dbs):
-    """{run number: [indices of its databases in the reconstruction file]} for a sampled LAMa result. A result that was
-    not merged is one run, number 1. merge_runs.py interleaves the runs round-robin (db 0 of every run, then db 1, ...),
-    which is undone here from "merged_from". None if that is not possible: databases were dropped as duplicates (or by
-    the output limit), so the file does not say which run each one came from."""
-    path = f"{base_dir}/{grid}/{db}/limits/results_{db}_{dist}_p{query_pct / 100.0:g}.json"
-    try:
-        with open(path) as f:
-            merged = json.load(f).get("merged_from")
-    except FileNotFoundError:
-        merged = None
-    if not merged:
-        return {1: list(range(n_dbs))}
-    used = {int(lab.removeprefix("run")): m["used"] for lab, m in merged.items()}
-    complete = all(m["used"] == m["returned"] for m in merged.values())
-    if sum(used.values()) != n_dbs or not (complete or len(used) == 1):
-        return None
-    out, k = {r: [] for r in used}, 0
-    for i in range(max(used.values())):
-        for r in used:
-            if i < used[r]:
-                out[r].append(k)
-                k += 1
-    return out
-
-
-def _reference_run(base_dir, grid, db, dist, query_pct, run):
-    """(record IDs, databases) of one LAMa run, for aligned_lama_space(align=(query_pct, run)). If it does not exist:
-    the first run there is at query_pct, else LAMa's result at FALLBACK_ALIGN_PCT; prints which one was used."""
-    ids, dbs = lama_space(base_dir, grid, db, dist, query_pct)
-    if dbs is None:
-        ids, dbs = lama_space(base_dir, grid, db, dist, FALLBACK_ALIGN_PCT)
-        if dbs is None:
-            raise FileNotFoundError(f"{db} {dist} {grid}: no LAMa run at {query_pct:g}% or {FALLBACK_ALIGN_PCT:g}% "
-                                    f"to align to")
-        print(f"[ALIGN] {db} {dist}: no LAMa run at {query_pct:g}%, aligned to {FALLBACK_ALIGN_PCT:g}% instead")
-        query_pct = FALLBACK_ALIGN_PCT
-    runs = lama_run_indices(base_dir, grid, db, dist, query_pct, len(dbs))
-    if runs is None:  # run unknown per database; database 0 is always the first run's
-        return ids, dbs[:1]
-    if run not in runs:
-        print(f"[ALIGN] {db} {dist}: no run {run} at {query_pct:g}%, aligned to its run {min(runs)} instead")
-        run = min(runs)
-    return ids, [dbs[i] for i in runs[run]]
-
-
-# aligned_lama_space(align=(query percent, run)): the query percent used where the reference percent has no result
+# aligned_lama_space(align=<query percent>): fallback query percent used when the reference percent is missing
 FALLBACK_ALIGN_PCT = 5.0
 
 
 def aligned_lama_space(base_dir, grid, db, dist, query_pct, align=None, as_array=False):
     """lama_space with the grid symmetries (8 in 2D, 16 for nh) used to re-orient LAMa's outputs. A symmetry is applied
-    to a whole run / file, so the spread between its databases is untouched.
+    to the whole file, so the spread between its databases is untouched.
     align=None: as saved.
-    align=(query percent, run), e.g. (1.0, 1): every RUN gets the symmetry whose mean database is closest to the mean
-      database of that one run (of the same dataset and distribution, as saved). The runs inside a merged file are
-      aligned separately; where they cannot be told apart (lama_run_indices is None) every database is aligned on its
-      own. Missing reference: see _reference_run. No ground truth: "true" is only used as the record's ID, to match
-      records between the two files (their order can differ). The reference's own orientation may be a wrong one, and
-      then every run of that dataset and distribution is wrong in the same way.
     align="truth": the symmetry with the lowest mean MSE to the TRUE database, one for the whole file. An oracle: the
       attacker cannot do this, so say so wherever the numbers are reported.
-    align=<query percent>, e.g. 5.0: one symmetry for the whole file, closest to the mean of ALL databases at that
-      query percent."""
+    align=<query percent>, e.g. 1.0 or 5.0: one symmetry for the whole file, closest to the mean of ALL databases at
+      that query percent (falling back to FALLBACK_ALIGN_PCT if that file is missing)."""
     true, dbs = lama_space(base_dir, grid, db, dist, query_pct, as_array=True)
     if dbs is None:
         return None, None
     if align is None or align == query_pct:
         return true, (dbs if as_array else list(dbs))
-    groups = [list(range(len(dbs)))]  # databases that get the same symmetry
     if align == "truth":
         target = true
     else:
-        if isinstance(align, (tuple, list)):
-            runs = lama_run_indices(base_dir, grid, db, dist, query_pct, len(dbs))
-            if align[0] == query_pct:
-                if runs is None:
-                    ref_ids, ref_dbs = true, dbs[:1]
-                else:
-                    run_num = align[1]
-                    if run_num not in runs:
-                        print(f"[ALIGN] {db} {dist}: no run {run_num} at {query_pct:g}%, aligned to its run {min(runs)} instead")
-                        run_num = min(runs)
-                    ref_ids, ref_dbs = true, dbs[runs[run_num]]
-            else:
-                ref_ids, ref_dbs = _reference_run(base_dir, grid, db, dist, *align)
-            groups = list(runs.values()) if runs is not None else [[i] for i in range(len(dbs))]
-        else:
-            ref_ids, ref_dbs = lama_space(base_dir, grid, db, dist, align, as_array=True)
+        ref_pct = float(align)
+        ref_ids, ref_dbs = lama_space(base_dir, grid, db, dist, ref_pct, as_array=True)
+        if ref_dbs is None:
+            ref_ids, ref_dbs = lama_space(base_dir, grid, db, dist, FALLBACK_ALIGN_PCT, as_array=True)
             if ref_dbs is None:
-                raise FileNotFoundError(f"{db} {dist}: no LAMa run at {align:g}% to align to")
+                raise FileNotFoundError(
+                    f"{db} {dist} {grid}: no LAMa run at {ref_pct:g}% or {FALLBACK_ALIGN_PCT:g}% to align to"
+                )
+            print(f"[ALIGN] {db} {dist}: no LAMa run at {ref_pct:g}%, aligned to {FALLBACK_ALIGN_PCT:g}% instead")
         pos = {tuple(t): p for t, p in zip(ref_ids, np.mean(ref_dbs, axis=0))}
         target = np.array([pos[tuple(t)] for t in true])
     if true.shape[1] == 2:
         images = grid_symmetries(dbs, grid_dim(grid))
     else:
         images = box_grid_symmetries(dbs, grid_sides(grid))
-    out = np.empty_like(dbs)
-    for idx in groups:
-        # truth: mean MSE over the databases; reference run: distance between the two runs' mean databases
-        costs = [np.mean(np.sum(((im[idx] if align == "truth" else im[idx].mean(axis=0)) - target) ** 2, axis=-1))
-                 for im in images]
-        best = images[int(np.argmin(costs))]
-        out[idx] = best[idx]
-    return true, (out if as_array else list(out))
+    # truth: mean MSE over the databases; reference query percent: distance between the two mean databases
+    costs = [
+        np.mean(np.sum(((im if align == "truth" else im.mean(axis=0)) - target) ** 2, axis=-1))
+        for im in images
+    ]
+    best = images[int(np.argmin(costs))]
+    return true, (best if as_array else list(best))
 
 
 def _box_task(args):

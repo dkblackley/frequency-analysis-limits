@@ -107,7 +107,7 @@ pub struct Args {
     /// Sampled setting: never write an inconsistent output. If the pair LNS ends without a fully
     /// consistent database, nothing is written and the whole pipeline is rerun (new query sample) while
     /// --lns-hours has time left; if none does, the process exits with code 3 (slurm: FAILED), so
-    /// run_me.sh resubmits. run_me.sh passes it for 2D runs; high-dim runs still write inconsistent output
+    /// the caller can resubmit. Pass it for 2D runs; high-dim runs still write inconsistent output
     #[arg(long)]
     require_consistent: bool,
 
@@ -178,22 +178,11 @@ pub struct Args {
     ortools_opt_margin: f64,
 }
 
-/// Strip a trailing `_run<digits>` suffix if present, returning `(base, Some("_run<digits>"))`.
-fn split_run_suffix(name: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = name.rfind("_run") {
-        let digits = &name[idx + 4..];
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return (&name[..idx], Some(&name[idx..]));
-        }
-    }
-    (name, None)
-}
-
 /// When `--padding > 0` for a 2D dataset or 3D `nh`, ensure `<base>_pad<P>/<name>/<name>.json` exists:
 /// if missing, load the unpadded dataset (e.g. `50x50/<name>/<name>.json` or `16x16x14/nh/nh.json`),
 /// shift every point by `+P` on each axis so it sits centered inside the padded grid, and atomically
 /// write it to `<base>_pad<P>/<name>/<name>.json`. Subsequent runs load the existing padded file directly.
-/// Returns the effective `dir_path` to use (preserving any `_run<k>` suffix).
+/// Returns the effective `dir_path` to use.
 fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
     if padding <= 0 || name == "grid" {
         return dir_path.to_string();
@@ -206,28 +195,16 @@ fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
     let p = Path::new(trimmed);
     let parent = p.parent().unwrap_or_else(|| Path::new("."));
     let grid = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let (grid_no_run, run_suffix) = split_run_suffix(grid);
     let pad_tag = format!("_pad{padding}");
 
-    let (effective_dir, base_padded_dir, unpadded_dir) = if let Some(unpadded_grid) =
-        grid_no_run.strip_suffix(&pad_tag)
-    {
-        (
-            p.to_path_buf(),
-            parent.join(grid_no_run),
-            parent.join(unpadded_grid),
-        )
+    let (effective_dir, unpadded_dir) = if let Some(unpadded_grid) = grid.strip_suffix(&pad_tag) {
+        (p.to_path_buf(), parent.join(unpadded_grid))
     } else {
-        let padded_grid = format!("{grid_no_run}{pad_tag}");
-        let base_padded = parent.join(&padded_grid);
-        let eff = match run_suffix {
-            Some(rs) => parent.join(format!("{padded_grid}{rs}")),
-            None => base_padded.clone(),
-        };
-        (eff, base_padded, parent.join(grid_no_run))
+        let padded_grid = format!("{grid}{pad_tag}");
+        (parent.join(&padded_grid), parent.join(grid))
     };
 
-    let padded_file = base_padded_dir.join(name).join(format!("{name}.json"));
+    let padded_file = effective_dir.join(name).join(format!("{name}.json"));
     if padded_file.exists() {
         debug!("Using existing padded dataset {}", padded_file.display());
     } else {
@@ -305,22 +282,6 @@ fn ensure_padded_dataset(dir_path: &str, name: &str, padding: i64) -> String {
             padding,
             n_points
         );
-    }
-
-    if effective_dir != base_padded_dir {
-        let eff_file = effective_dir.join(name).join(format!("{name}.json"));
-        if !eff_file.exists() && eff_file.symlink_metadata().is_err() {
-            if let Some(dir) = eff_file.parent() {
-                let _ = fs::create_dir_all(dir);
-            }
-            if let Some(base_grid) = base_padded_dir.file_name().and_then(|s| s.to_str()) {
-                let rel_target = format!("../../{base_grid}/{name}/{name}.json");
-                #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(&rel_target, &eff_file);
-                #[cfg(not(unix))]
-                let _ = fs::copy(&padded_file, &eff_file);
-            }
-        }
     }
 
     effective_dir.to_string_lossy().into_owned()
@@ -464,12 +425,6 @@ mod tests {
         // 3) Passing unpadded 50x50 with --padding 10 redirects to 50x50_pad10 and reuses existing file
         let eff2 = ensure_padded_dataset(tmp.path().join("50x50").to_str().unwrap(), "toy", 10);
         assert_eq!(eff2, pad_dir.to_str().unwrap());
-
-        // 4) Passing 50x50_pad10_run1 creates symlink and returns run1 dir
-        let run1 = tmp.path().join("50x50_pad10_run1");
-        let eff3 = ensure_padded_dataset(run1.to_str().unwrap(), "toy", 10);
-        assert_eq!(eff3, run1.to_str().unwrap());
-        assert!(run1.join("toy").join("toy.json").exists());
     }
 
     #[test]

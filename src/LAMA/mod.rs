@@ -34,7 +34,7 @@ pub mod utility;
 /// What lama_attack did. RestartNeeded: Pumpkin found no t = 1 start (sampled setting); the caller
 /// reruns the whole pipeline, which draws a new query sample. Inconsistent: the pair LNS found no fully
 /// consistent database and --require-consistent was set, so nothing was written; the caller reruns the
-/// pipeline if time is left, otherwise exits non-zero (run_me.sh resubmits).
+/// pipeline if time is left, otherwise exits non-zero so the caller can resubmit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttackOutcome {
     Finished,
@@ -75,7 +75,7 @@ pub struct SampledSearch {
     /// Wall-clock budget of the symmetry pick in seconds (runs after the LNS deadline)
     pub symmetry_secs: f64,
     /// Sampled setting: if no fully consistent database is found, write NOTHING and return
-    /// AttackOutcome::Inconsistent (--require-consistent; run_me.sh passes it for 2D runs only).
+    /// AttackOutcome::Inconsistent (--require-consistent; typically passed for 2D runs only).
     /// Default off: the restarts' best databases are written, flagged output_is_consistent = false.
     pub require_consistent: bool,
     /// Perfect setting (--query-percent 1.0): optional cap on total enumerated databases (0 = unlimited).
@@ -302,7 +302,7 @@ pub fn lama_attack(
     let largest_possible_val: i64 = flatten_nd(&high_pair, &high_pair, &low_pair);
     // With all queries observed, enumerate every database within epsilon. With dist noise the attacker
     // sees the (noisy) frequencies in the limit and knows the exact error bound (eps = max_dist_err).
-    // The min-error search misses the true DB at 15x15 even though it is within eps, so don't use it here.
+    // The min-error search can miss the true DB on small grids even though it is within eps, so don't use it here.
     let perfect = *query_percent == 1.0;
     // Fast O(1)-RAM exact path for noiseless `flat` with `--lazy-pairs` (avoids enumerating/storing
     // all |Q| DomPairs, e.g. 263.9M queries on 36x36x34).
@@ -794,41 +794,7 @@ pub fn lama_attack(
         info!("MSE to the truth (info only): centroid {centroid:?}, mean per database {mean_db:?}, database 0 {first_db:?}");
     }
 
-    // Sampled setting: an earlier result for this config may be better (reruns are random). Keep the
-    // better one in limits/ and put the other in limits/archive_other_runs/<timestamp>/. "Better" uses
-    // only what the attacker sees, never the truth: see sampled_rank.
-    let limits_dir = format!("{full_datapath}/limits");
-    let results_path = format!("{limits_dir}/results_{unique_name}.json");
-    let mut save_dir = limits_dir.clone();
-    if let Some(new) = lns_summary.as_ref() {
-        let ts = chrono_like_timestamp();
-        let other_dir = format!("{limits_dir}/archive_other_runs/{ts}");
-        let existing: Option<DbResult> =
-            fs::read_to_string(&results_path).ok().and_then(|s| serde_json::from_str(&s).ok());
-        let existing_rank = existing.as_ref().map(|e| sampled_rank(e.lns.as_ref()));
-        let new_rank = sampled_rank(Some(new));
-        match existing_rank {
-            Some(old_rank) if old_rank > new_rank => {
-                warn!(
-                    "The existing result is better ({old_rank:?} > {new_rank:?}: consistent, #consistent DBs, \
-                     -pairs outside, -error); keeping it and writing this run to {other_dir}"
-                );
-                save_dir = other_dir;
-            }
-            Some(old_rank) => {
-                info!("This run beats the existing result ({new_rank:?} >= {old_rank:?}); moving the old one to {other_dir}");
-                if fs::create_dir_all(&other_dir).is_ok() {
-                    for f in [results_path.clone(), format!("{limits_dir}/{unique_name}_reconstruction.json")] {
-                        let to = format!("{other_dir}/{}", f.rsplit('/').next().unwrap_or_default());
-                        if let Err(e) = fs::rename(&f, &to) {
-                            warn!("could not move {f} to {to}: {e}");
-                        }
-                    }
-                }
-            }
-            None => {}
-        }
-    }
+    let save_dir = format!("{full_datapath}/limits");
 
     info!("Saving correct solutions to {save_dir}/{unique_name}_reconstruction.json");
     save_reconstruction_data(&responses, &save_dir, &unique_name, &loaded_db);
@@ -869,21 +835,6 @@ pub fn lama_attack(
     info!("LAMA finished running on {db_name}");
     AttackOutcome::Finished
 }
-/// How good a sampled-setting result is, from what the ATTACKER sees only (never the true database):
-/// (output is fully consistent, number of distinct consistent databases, -pairs outside epsilon of the
-/// best database, -its total error). Larger is better. A result without an "lns" field (old code) is worst.
-pub fn sampled_rank(lns: Option<&crate::LAMA::lazy_lns::LnsSummary>) -> (bool, bool, usize, i64, i64) {
-    match lns {
-        None => (false, false, 0, i64::MIN, i64::MIN),
-        Some(l) => (
-            true,
-            l.output_is_consistent,
-            if l.output_is_consistent { l.returned } else { 0 },
-            -l.best_pairs_outside,
-            -l.best_total_error,
-        ),
-    }
-}
 
 /// (centroid MSE, mean per-database MSE, MSE of database 0); squared Euclidean distance, no alignment.
 fn mse_summary(data: &[Vec<ReconstructionDataPoint>]) -> (Option<f64>, Option<f64>, Option<f64>) {
@@ -908,23 +859,6 @@ fn mse_summary(data: &[Vec<ReconstructionDataPoint>]) -> (Option<f64>, Option<f6
     }
     let mean_db = data.iter().map(db_mse).sum::<f64>() / data.len() as f64;
     (Some(centroid_err / n_rec as f64), Some(mean_db), Some(db_mse(&data[0])))
-}
-
-/// YYYYmmdd_HHMMSS (UTC) from the system clock, without a date crate.
-fn chrono_like_timestamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // civil-from-days (Howard Hinnant)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}{m:02}{d:02}_{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 fn save_results(result: DbResult, file_path: &str) -> Result<(), LAMAError> {
